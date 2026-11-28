@@ -91,13 +91,14 @@ class DevelopmentSelectionTests(unittest.TestCase):
         text = workflow.read_text()
         self.assertIn('contents: read', text)
         self.assertIn('group: fedora-vm-${{ github.event.pull_request.number }}-', text)
-        self.assertIn("if: github.event.action == 'labeled'", text)
         self.assertIn('github.run_attempt == 1', text)
         self.assertIn('cancel-in-progress: false', text)
         self.assertIn('ref: ${{ github.event.pull_request.head.sha }}', text)
         self.assertIn('python3 -B -m unittest discover', text)
         self.assertNotIn('workflow_dispatch', text)
-        script = re.search(r'        run: \|\n((?:          .*\n)+)', text)[1]
+        step, = re.findall(r'^      - name: Probe the authorized signed Fedora scenario\n((?:^        .*\n)+)', text, re.M)
+        self.assertIn("if: github.event.action == 'labeled'", step)
+        script = re.search(r'        run: \|\n((?:          .*\n)+)', step)[1]
         for label, scenario in (('fedora-m-' + self.source, 'maintenance'),
                                 ('fedora-d-' + self.source, 'development'),
                                 ('fedora-m-' + 'b' * 40, None), ('fedora-development-producer', None)):
@@ -110,6 +111,34 @@ class DevelopmentSelectionTests(unittest.TestCase):
                                                               self.source, '--scenario', scenario, '--github-event', '/event.json'])
             else:
                 self.assertEqual((result.returncode, result.stdout), (2, ''))
+
+    def test_hosted_observer_only_runs_after_an_exact_head_check(self):
+        workflow = Path(ci.__file__).parents[1] / '.github/workflows/fedora-vm.yml'
+        step, = re.findall(r'^      - name: Observe hosted storage metadata\n((?:^        .*\n)+)', workflow.read_text(), re.M)
+        self.assertIn("if: github.event.action != 'labeled'", step)
+        self.assertIn('DP_EXPECTED_SOURCE: ${{ github.event.pull_request.head.sha }}', step)
+        script = re.search(r'        run: \|\n((?:          .*\n)+)', step)[1]
+        self.assertIn('/usr/bin/timeout 2s /usr/bin/git rev-parse', script)
+        self.assertIn('/usr/bin/timeout --signal=KILL 5s', script)
+        self.assertNotIn('tools/fedora_ci.py', script)
+        tools = self.root / 'tools'
+        tools.mkdir()
+        (tools / 'fedora_ci_storage.py').write_text(
+            'import sys\nassert sys.argv[1:] == ["observe-hosted"] and sys.flags.isolated and sys.flags.dont_write_bytecode\n'
+            'print(\'{"status":"observation"}\')\n')
+        git = ['/usr/bin/git', '-C', str(self.root)]
+        subprocess.run([*git, 'init', '-q', '--template='], check=True, timeout=5)
+        subprocess.run([*git, 'add', 'tools'], check=True, timeout=5)
+        subprocess.run([*git, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                        '-c', 'commit.gpgsign=false', 'commit', '-qm', 'observer fixture'], check=True, timeout=5)
+        revision = subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True, timeout=5).strip()
+        for head, status in ((revision, 'observation'), ('f' * 40, 'unavailable'), ('malformed', 'unavailable')):
+            result = subprocess.run(['/bin/bash', '-ec', script], cwd=self.root, env={'DP_EXPECTED_SOURCE': head},
+                                    capture_output=True, text=True, timeout=8, check=True)
+            record = json.loads(result.stdout)
+            self.assertEqual(record['status'], status)
+            if status == 'unavailable':
+                self.assertEqual(record['reason'], 'source-unavailable')
 
     def test_role_bound_bundle_admission_and_systemd_identity(self):
         fixture = public_fixture.PublicInputsTests()
