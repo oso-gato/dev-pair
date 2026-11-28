@@ -878,8 +878,8 @@ class Gptbox(Bootstrap):
         return f'{ROOT}/{context}/imported-releases/{platform_sha}/{sealed}/{self.admission_boot_id(boot)}.json'
 
     def import_authority(self, platform_sha, context, revision, sealed, manifest_sha):
-        from platform_release import publication_evidence
-        from platform_release_protocol import canonical, fields, image_record, portable_index
+        from platform_release import part_record
+        from platform_release_protocol import canonical, portable_index
 
         root = PLATFORM_RELEASES + '/' + platform_sha
         raw, index = self.read_config_record(root + '/platform.json', mode=None)
@@ -898,14 +898,12 @@ class Gptbox(Bootstrap):
         if (transports['part.json'] != {'sha256': sha(part_raw), 'bytes': len(part_raw)}
                 or transports['maintenance.oci.tar'] != {'sha256': row['archive_sha256'], 'bytes': row['archive_bytes']}):
             raise Blocked('maintenance transport differs from signed index')
-        fields(part, 'schema image oci_manifest_sha256 producer')
-        image = image_record(part['image'])
+        image = part_record(part, row, index['publisher_run'])
         expected = {'role': 'maintenance', 'source_sha': revision, 'context_sha256': context,
                     'image_id': sealed, 'archive_sha256': row['archive_sha256'], 'archive_bytes': row['archive_bytes']}
-        if (type(part['schema']) is not int or part['schema'] != 1 or part['oci_manifest_sha256'] != manifest_sha
+        if (part['oci_manifest_sha256'] != manifest_sha
                 or any(image[key] != value for key, value in expected.items())):
             raise Blocked('portable maintenance producer binding differs')
-        publication_evidence(image, part['producer'])
         return root, row, image['diff_ids'], part['producer']['result_sha256']
 
     def maintenance_labels(self, context, revision, sealed, row=None, diffs=None):

@@ -391,9 +391,12 @@ class PlatformReleaseTests(unittest.TestCase):
                 publisher.admit(self.source, tooling)
             resolver.assert_not_called()
         selected = publisher.tooling_row(reviewed)
+        partial = self.root / publisher.artifact_name('maintenance', self.source)
+        partial.mkdir()
+        publisher.write_json(partial / 'part.json', {'schema': 1, 'image': {}, 'oci_manifest_sha256': 'a' * 64, 'producer': {}})
         for agent, flags in ((False, {}), (True, {'site_chain': True, 'base': 'c' * 64})):
             output = self.root / f'unqualified-{agent}'
-            with self.assertRaisesRegex(protocol.Blocked, 'awaits both protected stock role qualification receipts'):
+            with self.assertRaisesRegex(protocol.Blocked, 'unexpected release record shape'):
                 publisher.assemble(self.root, output, self.source, 123, None if agent else 'initial', wanted,
                                    agent=agent, tooling=selected, **flags)
             self.assertFalse(output.exists())

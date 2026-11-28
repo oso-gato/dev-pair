@@ -67,19 +67,16 @@ def local_predecessor(producer, root, identity, index):
 
 
 def read_part(producer, root, index, role):
-    from platform_release import portable_image, publication_evidence
-    from platform_release_protocol import COMPONENT, image_record
+    from platform_release import part_record, portable_image
+    from platform_release_protocol import COMPONENT
 
     transfer = index['transports'][role]['files']['part.json']
     path = root / role / 'part.json'
     part = metadata(producer, path, transfer['sha256'])
     n.require(path.stat().st_size == transfer['bytes'], 'release part metadata length changed')
-    db.fields(part, 'schema image oci_manifest_sha256 producer', 'platform image part')
-    image = image_record(part['image'])
-    n.require(type(part['schema']) is int and part['schema'] == 1 and image['role'] == role,
-              'release part role or schema differs')
-    publication_evidence(image, part['producer'])
     component = index['components'][COMPONENT[role]]
+    image = part_record(part, component, index['publisher_run'])
+    n.require(image['role'] == role, 'release part role differs')
     n.require(portable_image(part, component if role != 'devbox' else None) == component,
               'protected image part differs from the portable release')
     return part

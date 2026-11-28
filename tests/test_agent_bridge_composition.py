@@ -255,7 +255,7 @@ class NightlyComposition(TestCase):
                   'occupied': False, 'placement': {}}
         input_helper = publish.public_inputs
 
-        def part(directory, role, source, end, tooling=None):
+        def part(directory, role, source, end, tooling=None, *, run=None):
             raw, value = publish.readonly_json(directory / 'part.json')
             self.assertEqual(value['image']['source_sha'], source)
             self.assertEqual(value['image']['role'], role)

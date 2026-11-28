@@ -257,7 +257,8 @@ def verify_local_parts(directory, value, end):
                     'portable host bundle identity differs')
         else:
             component = value['components'][COMPONENT[part]]
-            checked, _ = release.validate_image_part(local, part, source, end, component if part != 'devbox' else None)
+            checked, _ = release.validate_image_part(local, part, source, end, component if part != 'devbox' else None,
+                                                     run=value['publisher_run'])
             require(release.portable_image(checked, component) == component, 'portable image identity differs from exact archive')
 
 

@@ -13,6 +13,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 import fedora_ci as ci
@@ -188,7 +189,17 @@ class Export:
                         'transferred maintenance result differs from verified serial evidence')
             else:
                 require(frame['receipt'] == proof, 'transferred inner record differs from verified serial evidence')
-            release.write_image_part(stage, frame['image'], frame['receipt'], end, release.tooling_row(self.tooling))
+            tooling = release.tooling_row(self.tooling)
+            if tooling is not None and 'codex_toolset_sha256' in tooling:
+                from stock_qualification import SealedRole, certify
+
+                with tempfile.TemporaryDirectory(prefix='stock-qualification-', dir=self.volume.path) as work:
+                    sealed = SealedRole(Path(work), self.tooling['toolset'])
+                    release.write_image_part(
+                        stage, frame['image'], frame['receipt'], end, tooling, layer_audit=sealed.audit,
+                        qualify=lambda *args: certify(sealed, *args), run=int(os.environ['GITHUB_RUN_ID']))
+            else:
+                release.write_image_part(stage, frame['image'], frame['receipt'], end, tooling)
         probe.storage.parent_free()
         probe.report['platform_export'] = frame['image']
 

@@ -332,23 +332,40 @@ def tooling_row(tooling):
     return row
 
 
-def write_image_part(directory, image, proof, end, tooling=None, *, layer_audit=None):
+def part_record(part, tooling=None, run=None):
+    paired = tooling is not None and 'codex_toolset_sha256' in tooling
+    fields(part, 'schema image oci_manifest_sha256 producer' + (' qualification' if paired else ''))
+    require(type(part['schema']) is int and part['schema'] == (2 if paired else 1), 'protected image part schema differs')
+    image = image_record(part['image'])
+    manifest = hex_id(part['oci_manifest_sha256'])
+    publication_evidence(image, part['producer'])
+    if paired:
+        from stock_qualification import validate_receipt
+
+        require(image['role'] in ROLES[:2], 'stock qualification is restricted to the two agent roles')
+        validate_receipt(part['qualification'], image, manifest, tooling, run)
+    return image
+
+
+def write_image_part(directory, image, proof, end, tooling=None, *, layer_audit=None, qualify=None, run=None):
     image_record(image)
     publication_evidence(image, proof)
     audit = {'layer_audit': layer_audit} if layer_audit else {}
     manifest = image_archive(directory / archive_name(image['role']), image, end, tooling, **audit)
     data = {'schema': 1, 'image': image, 'oci_manifest_sha256': manifest, 'producer': proof}
+    if tooling is not None and 'codex_toolset_sha256' in tooling:
+        require(qualify is not None and run is not None, 'paired publication requires its protected stock role measurement')
+        data.update(schema=2, qualification=qualify(image, manifest, proof, tooling, run, end))
+    part_record(data, tooling, run)
     write_json(directory / PART_FILE, data)
     return data
 
 
-def validate_image_part(directory, role, source, end, tooling=None):
+def validate_image_part(directory, role, source, end, tooling=None, *, run=None):
     raw, part = readonly_json(directory / PART_FILE)
-    fields(part, 'schema image oci_manifest_sha256 producer')
-    image = image_record(part['image'])
-    require(type(part['schema']) is int and part['schema'] == 1 and image['role'] == role and image['source_sha'] == source,
+    image = part_record(part, tooling, run)
+    require(image['role'] == role and image['source_sha'] == source,
             'platform image part source or role differs')
-    publication_evidence(image, part['producer'])
     require(image_archive(directory / archive_name(role), image, end, tooling) == part['oci_manifest_sha256'],
             'platform image manifest digest changed')
     return part, digest(raw)
@@ -387,8 +404,6 @@ def assemble(inputs, output, source, run_id, previous, quota, *, agent=False, ba
 
         require(not agent and 'codex_toolset_sha256' in tooling and quota >= TRANSPORT_BUDGET + TOOLING_CACHE_BUDGET,
                 'full platform tooling requires exact paired inputs and the bounded tooling cache budget')
-    require(tooling is None or 'codex_toolset_sha256' not in tooling,
-            'paired Codex publication awaits both protected stock role qualification receipts')
     if site_chain:
         require(agent and previous is None, 'site-chained assembly only accepts an agent pair without a CI predecessor')
     else:
@@ -404,7 +419,7 @@ def assemble(inputs, output, source, run_id, previous, quota, *, agent=False, ba
         name = artifact_name(role, source)
         directory = inputs / name
         selection = tooling if role != 'devbox' else None
-        part, _ = validate_image_part(directory, role, source, end, selection)
+        part, _ = validate_image_part(directory, role, source, end, selection, run=run_id)
         components[COMPONENT[role]] = portable_image(part, selection)
         transports[role] = {'name': name, 'files': transport_record(directory, (archive_name(role), PART_FILE), ARCHIVE_LIMIT, end)}
     if not agent:
