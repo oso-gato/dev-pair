@@ -1,6 +1,6 @@
 """Test exact local admission and command ordering with a mocked native engine."""
 
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -642,6 +642,69 @@ class MaintenanceImportTests(unittest.TestCase):
         construct.assert_not_called()
         self.assertFalse(self.app.path(self.app.target + '/rpm-cache.json').exists())
         self.assertFalse(self.app.path(self.app.target + '/attempt.json').exists())
+
+    def test_prepared_readiness_preserves_commissioning_and_day0_storage_contracts(self):
+        import commission_host as commission
+        import devbox
+        import owner_day0 as day
+
+        self.prepare()
+        mountinfo = self.app.path('/proc/self/mountinfo')
+        mountinfo.parent.mkdir(parents=True)
+        mountinfo.write_text('4 1 8:1 / / rw - ext4 /dev/fixture rw\n')
+        live_storage = g.Gptbox.maintenance_storage.__get__(self.app)
+        tls = self.app.path('/fixture-tls.pem')
+        tls.write_bytes(b'local fixture')
+        policy_data = b'protected fixture policy'
+        policy = {'machine_id': 'fixture', 'site_config_sha256': EXPECTED, 'timers': [],
+                  'platform_sha256': EXPECTED, 'checklist': {'tls_profile': '/fixture'}}
+        index = {'components': {'maintenance-agent': {'context_sha256': EXPECTED}}}
+        live = object.__new__(commission.Live)
+        live.installer = SimpleNamespace(intake=SimpleNamespace(retained_index=lambda _: (None, index, None)))
+        live.authority = lambda _policy: ({}, {})
+        args = ['apply', '--source-sha', SOURCE, '--policy', '/fixture-policy', '--policy-sha256', g.sha(policy_data)]
+        self.app.atomic(self.app.target + '/result.json', canonical({
+            'kind': 'maintenance-gptbox-probe-candidate', 'source_sha': SOURCE, 'context_sha256': EXPECTED,
+            'boundary_and_version_cycles': 2, 'runtime_container_removed': True, 'job_admission': False,
+            'assembled_image_id': SEALED,
+        }).decode())
+        owner = day.DayZero(app=self.app)
+
+        with (patch.object(g, 'Gptbox', return_value=self.app), patch.object(self.app, 'maintenance_storage', live_storage),
+              patch.object(b, 'checked_file', return_value=tls), patch.object(day, 'BOOTSTRAP', str(self.app.state)),
+              patch.object(day, 'local_file', side_effect=Path),
+              patch.object(self.app, 'local_maintenance_completion') as complete):
+            with self.subTest(caller='day0'):
+                with self.assertRaisesRegex(devbox.db.Blocked, 'dedicated managed ext4 mount required'):
+                    owner.maintenance_receipt(SOURCE, EXPECTED)
+                complete.assert_not_called()
+            with self.subTest(caller='commissioning'):
+                with ExitStack() as controls:
+                    for name, result in (('protected', None), ('verify_checkout', None), ('capture', policy_data),
+                                         ('read_policy', policy), ('Live', live)):
+                        controls.enter_context(patch.object(commission, name, return_value=result))
+                    for name, result in (('inspect', {'boot_id': BOOT}), ('package', {}), ('require_first_site', None)):
+                        controls.enter_context(patch.object(commission.Commission, name, return_value=result))
+                    controls.enter_context(patch.object(commission, 'os', SimpleNamespace(
+                        getuid=lambda: 0, geteuid=lambda: 0, umask=lambda _: None)))
+                    controls.enter_context(patch.object(sys, 'path', list(sys.path)))
+                    controls.enter_context(patch.object(b, 'Bootstrap', return_value=SimpleNamespace(run=self.app.run)))
+                    later = controls.enter_context(patch.object(commission.Commission, 'require_inactive'))
+                    output = controls.enter_context(redirect_stdout(io.StringIO()))
+                    error = controls.enter_context(redirect_stderr(io.StringIO()))
+                    self.assertEqual(commission.main(args), 2)
+                later.assert_not_called()
+                self.assertEqual(output.getvalue(), '')
+                self.assertEqual(error.getvalue(),
+                                 'Host commissioning blocked. required protected host or release observation failed\n')
+            device = self.app.path(g.MAINTENANCE_STORE).stat().st_dev
+            healthy = {'device': f'{os.major(device)}:{os.minor(device)}'}
+            with patch.object(devbox, 'managed_storage', return_value=healthy) as storage:
+                self.assertIsNone(live.configuration(policy, {}))
+                self.assertEqual(owner.maintenance_receipt(SOURCE, EXPECTED), SEALED)
+            self.assertEqual(storage.call_count, 2)
+            self.assertTrue(all(call.kwargs == {'report_stage': None} for call in storage.call_args_list))
+            complete.assert_called_once_with(EXPECTED, SOURCE, SEALED)
 
     def test_setup_preserves_conflicting_host_state_before_fetching_or_mutating(self):
         self.app.atomic(g.STATE + '/desired.json', '{"other":"protected"}\n')

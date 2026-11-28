@@ -1445,7 +1445,7 @@ class Gptbox(Bootstrap):
             raise Blocked('normal host preparation must complete first')
         if prepared_host:
             with self.run.phase(ADAPTER_EXECUTION, 'dev-pair-initialize-adapter'), self.lock():
-                ready = self.maintenance_host_readiness(expected)
+                ready = self.maintenance_host_readiness(expected, prepared_assembly=True)
                 self._validate_host_ready(ready, revision, expected)
                 return self._assemble_locked(context, expected, upstream, revision, manifest, retry=retry, fresh=True)
         with self.lock():
@@ -2026,7 +2026,7 @@ class Gptbox(Bootstrap):
         self.event('prepare-maintenance-host', 'complete')
         return {**target, 'kind': 'maintenance-host-prerequisites', 'reused': False, 'job_admission': False}
 
-    def maintenance_host_readiness(self, context):
+    def maintenance_host_readiness(self, context, *, prepared_assembly=False):
         raw, desired = self.read_config_record(STATE + '/desired.json')
         prepared = self.protected_bytes(self.path(STATE + '/prepared'), 65536, 0o600)
         packages = self.protected_bytes(self.path(STATE + '/packages.txt'), 16384, 0o600)
@@ -2053,7 +2053,7 @@ class Gptbox(Bootstrap):
             raise Blocked('live maintenance host differs from its protected host preparation')
         account = self.verify_builder()
         self.maintenance_gateway(context, account)
-        device = self.maintenance_storage()
+        device = self.maintenance_storage(prepared_assembly=True) if prepared_assembly else self.maintenance_storage()
         graph = self.path(MAINTENANCE_STORE)
         node = graph.lstat()
         if (graph.resolve(strict=True) != graph or not stat.S_ISDIR(node.st_mode)
@@ -2062,7 +2062,7 @@ class Gptbox(Bootstrap):
             raise Blocked('maintenance image store is outside the bounded host allocation')
         return ready
 
-    def maintenance_storage(self):
+    def maintenance_storage(self, *, prepared_assembly=False):
         from devbox import db as devbox_controller, managed_storage
 
         host_admission = getattr(self, 'maintenance_admission_stage', None) == 'managed-storage'
@@ -2081,8 +2081,11 @@ class Gptbox(Bootstrap):
         if not 0 < len(raw) <= 1024 * 1024:
             raise Blocked('maintenance managed storage mount inventory is unbounded')
         try:
-            return managed_storage(raw.decode(), report_stage=observe)['device']
+            report_stage = observe if host_admission or prepared_assembly else None
+            return managed_storage(raw.decode(), report_stage=report_stage)['device']
         except devbox_controller.Blocked as error:
+            if not prepared_assembly:
+                raise
             raise MaintenanceStorageRefusal(error, last_stage) from None
 
     def initialize(self, context, expected, upstream, revision, sources, password_file=None, apply=False, retry=False,
