@@ -5,10 +5,12 @@ import os
 from pathlib import Path
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
@@ -214,6 +216,83 @@ class ControllerTests(unittest.TestCase):
         self.addCleanup(observer.close)
         self.assertTrue(committed)
         self.assertEqual(observer.inventory()['generation'],1)
+
+    def test_observer_open_resamples_live_sqlite_journal_detached_in_initial_inventory(self):
+        root = self.registry.root
+        journal = root / 'registry.sqlite3-journal'
+        writer = sqlite3.connect(self.registry.path, isolation_level=None)
+        self.addCleanup(writer.close)
+        writer.execute('BEGIN IMMEDIATE')
+        writer.execute("UPDATE metadata SET value='1' WHERE key='generation'")
+        descriptor = os.open(journal, os.O_RDONLY | os.O_NOFOLLOW)
+        self.addCleanup(os.close, descriptor)
+        read_stat, inventory = os.stat, c.Registry.inventory
+        observer_fd, samples = None, []
+
+        def initial_inventory(registry):
+            nonlocal observer_fd
+            self.assertTrue(registry.readonly)
+            observer_fd = registry.fd
+            return inventory(registry)
+
+        def sample(name, *args, **kwargs):
+            if name == journal.name and kwargs.get('dir_fd') == observer_fd and observer_fd is not None:
+                self.assertIs(kwargs.get('follow_symlinks'), False)
+                samples.append(name)
+                if len(samples) == 1:
+                    writer.commit()
+                    detached = os.fstat(descriptor)
+                    self.assertEqual(detached.st_nlink, 0)
+                    return detached
+            return read_stat(name, *args, **kwargs)
+
+        with (patch.object(os, 'stat', side_effect=sample),
+              patch.object(c.Registry, 'inventory', initial_inventory)):
+            observer = c.Observer(root)
+        self.addCleanup(observer.close)
+        self.assertEqual(samples, [journal.name, journal.name])
+        self.assertEqual(observer.inventory()['generation'], 1)
+        self.assertTrue(observer.registry.readonly)
+        with self.assertRaisesRegex(sqlite3.OperationalError, 'readonly'):
+            observer.registry.db.execute("UPDATE metadata SET value='2' WHERE key='generation'")
+        self.assertEqual(observer.inventory()['operations'], [])
+
+    def test_detached_journal_resample_preserves_private_shape_and_size_bound(self):
+        journal = 'registry.sqlite3-journal'
+        read_stat = os.stat
+
+        def inode(links, mode=stat.S_IFREG | 0o600, uid=os.getuid(), size=0):
+            return SimpleNamespace(st_nlink=links, st_mode=mode, st_uid=uid, st_size=size)
+
+        detached = inode(0)
+        for replacement, refusal in (
+                (inode(1), None),
+                (detached, 'unsafe controller file'),
+                (inode(2), 'unsafe controller file'),
+                (inode(1, stat.S_IFLNK | 0o777), 'unsafe controller file'),
+                (inode(1, stat.S_IFREG | 0o644), 'unsafe controller file'),
+                (inode(1, uid=os.getuid() + 1), 'unsafe controller file'),
+                (inode(1, size=c.BYTES), 'controller state byte bound'),
+        ):
+            with self.subTest(replacement=replacement):
+                observations = iter((detached, replacement))
+                reads = []
+
+                def sample(name, *args, **kwargs):
+                    if name == journal:
+                        self.assertEqual(kwargs.get('dir_fd'), self.registry.fd)
+                        self.assertIs(kwargs.get('follow_symlinks'), False)
+                        reads.append(name)
+                        return next(observations)
+                    return read_stat(name, *args, **kwargs)
+
+                with patch.object(os, 'stat', side_effect=sample):
+                    if refusal is None:
+                        self.registry.check_files()
+                    else:
+                        with self.assertRaisesRegex(ValueError, refusal):
+                            self.registry.check_files()
+                self.assertEqual(reads, [journal, journal])
 
     def test_present_sqlite_journal_keeps_private_file_and_size_checks(self):
         journal=self.registry.root/'registry.sqlite3-journal'

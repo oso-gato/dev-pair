@@ -43,11 +43,29 @@ def digest(value):require(type(value) is str and re.fullmatch('[0-9a-f]{64}',val
 def session(value):
     require(type(value) is str and str(uuid.UUID(value))==value,'invalid controller session UUID');return value
 
-def private_file(name,dir_fd):
-    node=os.stat(name,dir_fd=dir_fd,follow_symlinks=False)
-    require(stat.S_ISREG(node.st_mode) and node.st_uid==os.getuid() and node.st_nlink==1 and
-            stat.S_IMODE(node.st_mode)==0o600,'unsafe controller file')
+def _private_file_mode(node):
+    return (stat.S_ISREG(node.st_mode) and node.st_uid == os.getuid()
+            and stat.S_IMODE(node.st_mode) == 0o600)
+
+
+def _check_private_file(node):
+    require(_private_file_mode(node) and node.st_nlink == 1, 'unsafe controller file')
     return node
+
+
+def private_file(name, dir_fd):
+    return _check_private_file(os.stat(name, dir_fd=dir_fd, follow_symlinks=False))
+
+
+def _optional_journal(name, dir_fd):
+    try:
+        node = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if node.st_nlink == 0 and _private_file_mode(node):
+            # A concurrent SQLite commit can detach the sampled inode.
+            node = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    return _check_private_file(node)
 
 class DispatchFrozen(ValueError):
     pass
@@ -199,11 +217,9 @@ class Registry:
                 expected=self.control_nodes[name] if self.control_nodes is not None else {'device':held.st_dev,'inode':held.st_ino}
                 require((current.st_dev,current.st_ino)==(held.st_dev,held.st_ino)==(expected['device'],expected['inode']) and
                         held.st_nlink==1,'controller control-file identity changed')
-        # A concurrent SQLite commit can unlink the optional rollback journal.
-        try:
-            total+=private_file(journal,self.fd).st_size
-        except FileNotFoundError:
-            pass
+        current = _optional_journal(journal, self.fd)
+        if current is not None:
+            total += current.st_size
         require(total<=BYTES,'controller state byte bound')
     def close(self):
         require(not self.owner_active,'cannot close an active controller owner')
