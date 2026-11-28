@@ -150,6 +150,24 @@ class RenewalTests(unittest.TestCase):
         self.assertEqual(requests['recorded-effect']['attempt_id'], self.effect)
         self.assertEqual(requests['still-pending']['state'], 'pending')
 
+    def test_paired_target_defers_incompatible_active_selection_before_claim_or_activation(self):
+        reference = self.release('b', self.prior)
+        target = self.renewal.release(reference)
+        for role in r.ROLES:
+            target['components'][role + '-agent'].update(codex_version='0.172.0', codex_toolset_sha256='a' * 64)
+        reference = r.identity(target)
+        r.replace_json(self.control / 'releases' / (reference + '.json'), target)
+        self.request(reference)
+        with mock.patch.object(self.renewal.driver, 'invoke', wraps=self.renewal.driver.invoke) as driver:
+            result = self.renewal.apply('agent')
+        self.assertEqual(result['phase'], 'deferred')
+        self.assertEqual(result['failure']['reason'], 'active session model or effort is outside the selected Codex tooling profile')
+        self.assertEqual(self.renewal.live_release(), self.prior)
+        self.assertFalse(self.effect_lock.with_name('frozen').exists())
+        actions = {call.args[0] for call in driver.call_args_list}
+        self.assertTrue(actions.isdisjoint({'preflight-resume', 'preflight-allowance', 'activate', 'resume-without-effects'}))
+        self.assertNotIn('continuity_funds', result)
+
     def test_all_both_role_sessions_resume_over_three_distinct_scopes(self):
         previous = self.prior
         for value, scope in zip('bcd', ('agent', 'devbox', 'host')):

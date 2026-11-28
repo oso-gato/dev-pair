@@ -92,7 +92,8 @@ class PortableSiteTests(unittest.TestCase):
             finally:
                 os.close(descriptor)
 
-    def stage(self, source_code, *, agent=False, older=None, base=None, stable=None, local_prior=None, run=None, native=False):
+    def stage(self, source_code, *, agent=False, older=None, base=None, stable=None, local_prior=None, run=None, native=False,
+              toolset=None):
         source = source_code * 40
         roles = ('maintenance', 'development') if agent else ('maintenance', 'development', 'devbox', 'host')
         index = {'schema': 3 if local_prior is not None else 2, 'kind': site.AGENT if agent else site.FULL, 'repository': 'oso-gato/dev-pair',
@@ -116,6 +117,9 @@ class PortableSiteTests(unittest.TestCase):
                 role_evidence[role] = {'oci_config_sha256': config, 'oci_manifest_sha256': oci}
                 if role != 'devbox':
                     row.update(codex_version=stable or ('2.0.0' if agent else '1.0.0'), codex_source_sha=source, codex_sha256='f'*64)
+                    if toolset is not None:
+                        from gptbox import toolset_identity
+                        row['codex_toolset_sha256'] = toolset_identity(toolset)
                     role_evidence[role]['context_sha256'] = context
                 index['components'][role if role == 'devbox' else role + '-agent'] = row
                 image = {'role': role, 'source_sha': source, 'context_sha256': context, 'image_id': config,
@@ -146,8 +150,11 @@ class PortableSiteTests(unittest.TestCase):
                         image['diff_ids'].append('sha256:' + '8'*64)
                         capabilities[role] = {'tooling_image_id': '9'*64, 'tooling_diff_ids': image['diff_ids'][:1],
                                               'tooling_recipe_sha256': '8'*64, 'signed_base': base_proof}
-                filenames = {role + '.oci.tar': archive, 'part.json': self.canonical({'schema': 1, 'image': image,
-                              'oci_manifest_sha256': oci, 'producer': capabilities[role]})}
+                part = {'schema': 1, 'image': image, 'oci_manifest_sha256': oci, 'producer': capabilities[role]}
+                if role != 'devbox' and toolset is not None:
+                    from test_stock_qualification import projected_receipt
+                    part.update(schema=2, qualification=projected_receipt(image, toolset, oci, index['publisher_run']))
+                filenames = {role + '.oci.tar': archive, 'part.json': self.canonical(part)}
             files[role] = filenames
             index['transports'][role] = {'name': f'platform-{role}-{source}',
                                          'files': {name: {'bytes': len(data), 'sha256': r.sha(data)} for name, data in filenames.items()}}

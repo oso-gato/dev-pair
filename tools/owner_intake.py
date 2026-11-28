@@ -1033,6 +1033,7 @@ def role_site_profiles(intake, controller, selected, binding, job, manifest_sha,
         p.require(labels['dev-pair.role'] == role and labels['dev-pair.standards'] == p.STANDARDS and
                   labels['dev-pair.codex.sha256'] == binary and
                   labels['dev-pair.codex.version'] == row['codex_version'] and
+                  labels.get('dev-pair.codex.toolset') == component.get('codex_toolset_sha256') == row.get('codex_toolset_sha256') and
                   labels['org.opencontainers.image.revision'] == component['source_revision'] and
                   labels['dev-pair.context'] == component['config_sha256'],
                   'Selected role labels do not bind the verified runtime and stock binary.')

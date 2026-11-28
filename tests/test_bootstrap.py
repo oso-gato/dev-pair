@@ -563,6 +563,7 @@ class BootstrapTests(unittest.TestCase):
         source.write_bytes((ROOT / 'tools/candidate.py').read_bytes())
         (repo / 'tools/fedora_oci.py').write_bytes((ROOT / 'tools/fedora_oci.py').read_bytes())
         (repo / 'tools/public_inputs.py').write_bytes((ROOT / 'tools/public_inputs.py').read_bytes())
+        (repo / 'tools/codex_toolset.py').write_bytes((ROOT / 'tools/codex_toolset.py').read_bytes())
         for arguments in [('init', '--quiet'), ('add', 'tools'),
                           ('-c', 'user.name=Offline fixture', '-c', 'user.email=fixture@example.invalid',
                            '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null',

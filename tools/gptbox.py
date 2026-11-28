@@ -23,6 +23,7 @@ from bootstrap import (Bootstrap, Blocked, STATE, DEVELOPMENT_HOST_INTENT, Comma
                        ACCESS_MODE, ATTENDED_ACCESS, SUDO_PACKAGE_QUERY, _RoleIdentity, _canonical_role_id, github_keys, operator_password,
                        role_subordinate_range, validate_sources)
 import candidate
+import codex_toolset
 import fedora_rpm_cache
 from gptbox_runtime import (JOB, JOB_READONLY_MOUNTS, OPERATION, REPOSITORY_APPROVALS, RUNTIME_SCRATCH_MIB, TURN_READONLY_MOUNTS,
                            git_output, host_job_inputs, kernel_text, repository_origin, verify_offline_runtime,
@@ -113,7 +114,7 @@ PACKAGE_SCRIPT = ('set -eu; dnf -y --refresh --setopt=gpgcheck=1 --setopt=localp
                   'rm /tmp/upstream-packages /tmp/resolved-packages; dnf clean all')
 ADAPTER_SOURCE_FILES = ('gptbox.py', 'gptbox_runtime.py', 'bootstrap.py', 'selinux_bootstrap.py',
                         'candidate.py', 'native_io.py', 'native_relay.py', 'fedora_oci.py', 'fedora_rpm_cache.py',
-                        'public_inputs.py', 'storage.py', 'storage_observation.py', 'selected_payload.py')
+                        'public_inputs.py', 'codex_toolset.py', 'storage.py', 'storage_observation.py', 'selected_payload.py')
 
 
 class StaleBuilderMapping(Blocked):
@@ -126,6 +127,15 @@ def sha(data):
 
 def image_inputs_bytes(inputs):
     return json.dumps(inputs, sort_keys=True).encode() + b'\n'
+
+
+def toolset_identity(toolset):
+    return codex_toolset.sha(codex_toolset.canonical(codex_toolset.validate(toolset)))
+
+
+def toolset_image_files(toolset):
+    return {f'/opt/dev-pair/bin/{codex_toolset.COMPANION}': toolset['companion']['sha256'],
+            codex_toolset.CATALOG_PATH: toolset['catalog']['derived']['sha256']}
 
 
 def exact_oci_timeout(observed, expected, ceiling):
@@ -228,6 +238,7 @@ class Gptbox(Bootstrap):
     def __init__(self, root=Path('/'), run=None):
         super().__init__(root, run or ProbeCommands())
         self.rpm_cache = None
+        self.ci_toolset = None
 
     @property
     def codex_version(self):
@@ -399,6 +410,18 @@ class Gptbox(Bootstrap):
                 (receipt['codex_source_sha'], receipt['codex_binary_sha256'], receipt['codex_binary_bytes']) != (codex_source, binary, size) or
                 (len(bundle), sha(bundle)) != artifacts['codex.sigstore'][1:]):
             raise Blocked('native CI tooling does not match the original strict signature verification')
+        if tooling['schema'] == 2:
+            selected = tooling['toolset']
+            if incoming.get('public_input_version') != 4 or incoming.get('codex_toolset_sha256') != toolset_identity(selected):
+                raise Blocked('native CI signed toolset differs from the protected request')
+            for name in helper.PAIRED_EVIDENCE:
+                node = self.protected(evidence / name).lstat()
+                if not stat.S_ISREG(node.st_mode) or node.st_nlink != 1 or stat.S_IMODE(node.st_mode) != 0o444:
+                    raise Blocked('native CI toolset evidence is not protected')
+            helper.validate_paired_evidence(source.parent, tooling)
+            self.ci_toolset = selected
+        elif 'codex_toolset_sha256' in incoming or self.ci_toolset is not None:
+            raise Blocked('native CI signed tooling profile is inconsistent')
         self.ci_tooling_identity = (version, binary)
         self.ci_tooling_request = (source.parent / 'context', incoming['context_sha256'], revision)
 
@@ -410,7 +433,8 @@ class Gptbox(Bootstrap):
             self.protected(file)
         _, _, manifest = self.check_gptbox_inputs(context, expected, expected_role=self.role)
         if (manifest['role'] != self.role or manifest['fedora']['image'] != FEDORA
-                or manifest['codex']['version'] != self.codex_version or manifest['codex']['sha256'] != self.codex_sha):
+                or manifest['codex']['version'] != self.codex_version or manifest['codex']['sha256'] != self.codex_sha
+                or manifest.get('toolset') != self.ci_toolset):
             raise Blocked('adapter requires independently verified pinned inputs for its role')
         if manifest['source_sha'] != revision or not re.fullmatch(r'[0-9a-f]{40}', revision or ''):
             raise Blocked('context source differs from requested adapter target')
@@ -857,8 +881,8 @@ class Gptbox(Bootstrap):
         return f'{ROOT}/{context}/imported-releases/{platform_sha}/{sealed}/{self.admission_boot_id(boot)}.json'
 
     def import_authority(self, platform_sha, context, revision, sealed, manifest_sha):
-        from platform_release import publication_evidence
-        from platform_release_protocol import canonical, fields, image_record, portable_index
+        from platform_release import part_record
+        from platform_release_protocol import canonical, portable_index
 
         root = PLATFORM_RELEASES + '/' + platform_sha
         raw, index = self.read_config_record(root + '/platform.json', mode=None)
@@ -877,14 +901,12 @@ class Gptbox(Bootstrap):
         if (transports['part.json'] != {'sha256': sha(part_raw), 'bytes': len(part_raw)}
                 or transports['maintenance.oci.tar'] != {'sha256': row['archive_sha256'], 'bytes': row['archive_bytes']}):
             raise Blocked('maintenance transport differs from signed index')
-        fields(part, 'schema image oci_manifest_sha256 producer')
-        image = image_record(part['image'])
+        image = part_record(part, row, index['publisher_run'])
         expected = {'role': 'maintenance', 'source_sha': revision, 'context_sha256': context,
                     'image_id': sealed, 'archive_sha256': row['archive_sha256'], 'archive_bytes': row['archive_bytes']}
-        if (type(part['schema']) is not int or part['schema'] != 1 or part['oci_manifest_sha256'] != manifest_sha
+        if (part['oci_manifest_sha256'] != manifest_sha
                 or any(image[key] != value for key, value in expected.items())):
             raise Blocked('portable maintenance producer binding differs')
-        publication_evidence(image, part['producer'])
         return root, row, image['diff_ids'], part['producer']['result_sha256']
 
     def maintenance_labels(self, context, revision, sealed, row=None, diffs=None):
@@ -897,6 +919,8 @@ class Gptbox(Bootstrap):
                   'org.opencontainers.image.revision': revision, 'dev-pair.standards': candidate.STANDARDS}
         if row is not None:
             wanted.update({'dev-pair.codex.version': row['codex_version'], 'dev-pair.codex.sha256': row['codex_sha256']})
+            if labels.get('dev-pair.codex.toolset') != row.get('codex_toolset_sha256'):
+                raise Blocked('installed maintenance signed toolset differs from the portable component')
             if (actual.get('Digest') != 'sha256:' + row['oci_manifest_sha256'] or actual.get('Os') != 'linux'
                     or actual.get('Architecture') != 'amd64' or image_diff_ids(actual['RootFS']['Layers']) != diffs):
                 raise Blocked('installed maintenance OCI manifest, architecture or layers differ')
@@ -913,7 +937,7 @@ class Gptbox(Bootstrap):
                 'boot_id': boot, 'distrobox_sha': DBX_SHA, 'boundary_and_version_cycles': 2,
                 'runtime_container_removed': True, 'job_admission': False, 'producer_result_sha256': producer}
 
-    def admitted_maintenance_image(self, context, revision, sealed, platform_sha=None):
+    def admitted_maintenance_image(self, context, revision, sealed, platform_sha=None, *, expected_toolset=None):
         if platform_sha is not None:
             boot = self.live_boot_id()
             path = self.import_receipt_path(context, platform_sha, sealed, boot)
@@ -923,11 +947,15 @@ class Gptbox(Bootstrap):
             raw, proof = self.read_config_record(path)
             manifest_sha = raw_digest(proof.get('oci_manifest_sha256'))
             _, row, diffs, producer = self.import_authority(platform_sha, context, revision, sealed, manifest_sha)
+            if expected_toolset is not None and row.get('codex_toolset_sha256') != raw_digest(expected_toolset):
+                raise Blocked('protected maintenance release selects a different signed toolset')
             expected = self.import_admission(platform_sha, context, revision, sealed, manifest_sha, boot, producer)
             if raw != image_inputs_bytes(expected):
                 raise Blocked('imported maintenance proof differs from the selected release or boot')
             return self.maintenance_labels(context, revision, sealed, row, diffs)['dev-pair.codex.version']
         self.maintenance_gateway(context)
+        if expected_toolset is not None:
+            raise Blocked('signed toolset requires protected portable maintenance evidence')
         return self.local_maintenance_completion(context, revision, sealed)
 
     def local_maintenance_completion(self, context, revision, sealed):
@@ -1038,6 +1066,13 @@ class Gptbox(Bootstrap):
                  RUNTIME: raw_digest(labels['dev-pair.runtime'])}
         expected = {'source_sha': revision, 'context_sha256': context, 'distrobox_sha': DBX_SHA,
                     'role': 'maintenance', 'files': files}
+        if 'dev-pair.codex.toolset' in labels:
+            spec = inputs.get('toolset')
+            if toolset_identity(spec) != labels['dev-pair.codex.toolset'] or spec['version'] != labels['dev-pair.codex.version'] \
+                    or spec['binary']['sha256'] != files['/opt/dev-pair/bin/codex']:
+                raise Blocked('imported maintenance signed toolset identity differs')
+            files.update(toolset_image_files(spec))
+            expected['toolset'] = spec
         if inputs != expected or inputs_sha != labels['dev-pair.inputs']:
             raise Blocked('imported maintenance sealed input identity differs')
         _, seal = read('sealed.json')
@@ -1347,6 +1382,9 @@ class Gptbox(Bootstrap):
             try:record=json.loads(stream.read(16385),object_pairs_hook=fedora_oci.unique)
             except (ValueError,UnicodeError):raise Blocked('invalid prepared completion JSON') from None
         self.check_prepared_record(record, expected, revision, manifest['codex']['sha256'])
+        toolset = manifest.get('toolset')
+        if record.get('codex_toolset_sha256') != (None if toolset is None else toolset_identity(toolset)):
+            raise Blocked('prepared completion differs from current signed toolset')
         if record['kind'] == 'full-adapter-candidate':
             if (record['runtime_sha256'] != sha(Path(__file__).with_name('gptbox_runtime.py').read_bytes())
                     or record['init_sha256'] != sha(self.scripts['distrobox-init'])):
@@ -1360,9 +1398,13 @@ class Gptbox(Bootstrap):
             record.get('codex_sha256')==raw_digest(codex_sha) and record.get('distrobox_assembled') is False and record.get('runtime_validated') is False and
             type(record.get('image_id')) is str and re.fullmatch(r'(?:sha256:)?[0-9a-f]{64}',record['image_id']))
         if not common:raise Blocked('prepared completion target/pins mismatch')
+        extras = set()
+        if 'codex_toolset_sha256' in record:
+            raw_digest(record['codex_toolset_sha256'])
+            extras.add('codex_toolset_sha256')
         if record.get('kind')=='host-maintenance-gptbox-oci-candidate':
             keys=set('kind source_sha context_sha256 base_image codex_sha256 image_id local_tag runtime_user storage_driver launch distrobox_assembled runtime_validated fedora_base'.split())
-            if not keys<=set(record)<=keys|{'logical_storage'} or record['local_tag']!='localhost/dev-pair/maintenance-gptbox:'+expected or record['runtime_user']!='dp-maint' or record['storage_driver']!='vfs' or record['launch']!='blocked: stock Distrobox 1.8.2.5 adds privileged, label=disable and host mounts':raise Blocked('unsupported legacy prepared completion')
+            if not keys<=set(record)<=keys|extras|{'logical_storage'} or record['local_tag']!='localhost/dev-pair/maintenance-gptbox:'+expected or record['runtime_user']!='dp-maint' or record['storage_driver']!='vfs' or record['launch']!='blocked: stock Distrobox 1.8.2.5 adds privileged, label=disable and host mounts':raise Blocked('unsupported legacy prepared completion')
             if 'logical_storage' in record:
                 value=record['logical_storage']
                 if type(value) is not dict or set(value)!={'logical_size_bytes','layer_count','layer_digests','semantics'} or value['semantics']!='logical-descriptors-not-unique-physical-usage':raise Blocked('invalid legacy logical descriptors')
@@ -1370,7 +1412,7 @@ class Gptbox(Bootstrap):
                 if not (size is None or type(size) is int and 0<=size<2**63) or not (layers is None and count is None or type(layers) is list and len(layers)<=128 and type(count) is int and count==len(layers) and all(type(v) is str and re.fullmatch('sha256:[0-9a-f]{64}',v) for v in layers)):raise Blocked('invalid legacy logical descriptors')
         elif record.get('kind')=='full-adapter-candidate':
             keys=set('schema kind source_sha context_sha256 standards_sha base_image codex_sha256 distrobox_sha init_sha256 runtime_sha256 inputs_sha256 recipe_sha256 platform distrobox_assembled runtime_validated image_id fedora_base'.split())
-            if not keys <= set(record) <= keys | {'rpm_cache_manifest_sha256'} or type(record['schema']) is not int or record['schema']!=1 or record['standards_sha']!=candidate.STANDARDS or record['distrobox_sha']!=DBX_SHA or record['platform']!={'os':'linux','architecture':'amd64'}:raise Blocked('invalid full prepared completion')
+            if not keys <= set(record) <= keys | extras | {'rpm_cache_manifest_sha256'} or type(record['schema']) is not int or record['schema']!=1 or record['standards_sha']!=candidate.STANDARDS or record['distrobox_sha']!=DBX_SHA or record['platform']!={'os':'linux','architecture':'amd64'}:raise Blocked('invalid full prepared completion')
             for name in ('image_id', 'runtime_sha256', 'init_sha256', 'inputs_sha256', 'recipe_sha256'):
                 raw_digest(record[name])
             if 'rpm_cache_manifest_sha256' in record:
@@ -1420,7 +1462,9 @@ class Gptbox(Bootstrap):
             labels=rows[0].get('Labels') or (rows[0].get('Config',{}).get('Labels',{}) if type(rows[0].get('Config',{})) is dict else {})
             wanted={'dev-pair.context':expected,'org.opencontainers.image.revision':revision,'dev-pair.role':'maintenance','dev-pair.standards':candidate.STANDARDS,'dev-pair.codex.version':self.codex_version}
             if prepared['kind']=='full-adapter-candidate':wanted.update({'dev-pair.distrobox':DBX_SHA,'dev-pair.inputs':prepared['inputs_sha256'],'dev-pair.runtime':prepared['runtime_sha256'],'dev-pair.init':prepared['init_sha256'],'dev-pair.codex.sha256':prepared['codex_sha256']})
-            if type(labels) is not dict or any(labels.get(k)!=v for k,v in wanted.items()):raise Blocked('prepared immutable image labels mismatch')
+            if (type(labels) is not dict or any(labels.get(k)!=v for k,v in wanted.items())
+                    or labels.get('dev-pair.codex.toolset') != prepared.get('codex_toolset_sha256')):
+                raise Blocked('prepared immutable image labels mismatch')
         if self.path(self.target + '/result.json').exists():
             verify_prepared_image()
             if fresh or self.path(self.target+'/candidate-image.json').exists():
@@ -1635,12 +1679,27 @@ class Gptbox(Bootstrap):
         inputs = {'source_sha': revision, 'context_sha256': expected, 'distrobox_sha': DBX_SHA,
                   'role': self.role,
                   'files': {'/opt/dev-pair/bin/codex': sha(files['codex']), '/usr/bin/distrobox-init': sha(files['distrobox-init']), RUNTIME: sha(runtime)}}
+        toolset = manifest.get('toolset')
+        toolset_sha = None
+        if toolset is not None:
+            if toolset != self.ci_toolset:
+                raise Blocked('full image toolset differs from the authenticated native producer request')
+            toolset_sha = toolset_identity(toolset)
+            for path in toolset_image_files(toolset):
+                name = Path(path).name
+                files[name] = candidate.capture_toolset_file(Path(context) / name, name, candidate.paired_files(manifest)[name])
+            inputs['files'].update(toolset_image_files(toolset))
+            inputs['toolset'] = toolset
         input_bytes = image_inputs_bytes(inputs)
         input_digest = sha(input_bytes)
         recipe = (f'FROM {FEDORA}\nRUN {PACKAGE_SCRIPT}\n'
                   f'COPY --chmod=0555 codex /opt/dev-pair/bin/codex\nCOPY --chmod=0555 distrobox-init /usr/bin/distrobox-init\nCOPY --chmod=0555 runtime.py {RUNTIME}\nCOPY --chmod=0444 inputs.json {BASE}/inputs.json\n'
                   f'LABEL dev-pair.context={expected} dev-pair.distrobox={DBX_SHA} org.opencontainers.image.revision={revision} dev-pair.role={self.role} dev-pair.standards={candidate.STANDARDS} dev-pair.codex.version={self.codex_version} dev-pair.inputs={input_digest} dev-pair.runtime={sha(runtime)} dev-pair.init={sha(files['distrobox-init'])} dev-pair.codex.sha256={sha(files['codex'])}\nENV HOME=/home/gpt PATH=/opt/dev-pair/bin:/usr/bin:/bin container=podman LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8\n')
         lines = recipe.splitlines()
+        if toolset_sha is not None:
+            lines.extend((f'COPY --chmod=0555 {codex_toolset.COMPANION} /opt/dev-pair/bin/{codex_toolset.COMPANION}',
+                          f'COPY --chmod=0444 {codex_toolset.CATALOG} {codex_toolset.CATALOG_PATH}',
+                          f'LABEL dev-pair.codex.toolset={toolset_sha}'))
         if self.rpm_cache:
             label = next(index for index, line in enumerate(lines) if line.startswith('LABEL '))
             lines[label] += ' dev-pair.rpm-cache=' + self.rpm_cache[1]
@@ -1679,6 +1738,8 @@ class Gptbox(Bootstrap):
             'distrobox_sha':DBX_SHA,'init_sha256':sha(files['distrobox-init']),'runtime_sha256':sha(runtime),
             'inputs_sha256':input_digest,'recipe_sha256':sha(recipe.encode()),
             'platform':{'os':'linux','architecture':'amd64'},'distrobox_assembled':False,'runtime_validated':False}
+        if toolset_sha is not None:
+            binding['codex_toolset_sha256'] = toolset_sha
         if self.rpm_cache:
             binding['rpm_cache_manifest_sha256'] = self.rpm_cache[1]
         location=self.target+'/candidate-image.json'
@@ -1748,6 +1809,8 @@ class Gptbox(Bootstrap):
         wanted={'dev-pair.context':expected,'dev-pair.distrobox':DBX_SHA,'org.opencontainers.image.revision':revision,
             'dev-pair.role':self.role,'dev-pair.standards':candidate.STANDARDS,'dev-pair.codex.version':self.codex_version,
             'dev-pair.inputs':binding['inputs_sha256'],'dev-pair.runtime':binding['runtime_sha256'],'dev-pair.init':binding['init_sha256'],'dev-pair.codex.sha256':binding['codex_sha256']}
+        if labels.get('dev-pair.codex.toolset') != toolset_sha:
+            raise Blocked('full candidate immutable toolset differs')
         if self.rpm_cache:
             wanted['dev-pair.rpm-cache'] = self.rpm_cache[1]
         if (type(rows) is not list or len(rows)!=1 or image_id(rows[0]['Id'])!=base or rows[0].get('Architecture')!='amd64' or
@@ -2658,6 +2721,8 @@ class DevelopmentGptbox(Gptbox):
                   'dev-pair.inputs': sha(image_inputs_bytes(inputs)), 'dev-pair.standards': candidate.STANDARDS,
                   'dev-pair.distrobox': DBX_SHA, 'dev-pair.codex.version': self.codex_version,
                   'org.opencontainers.image.revision': revision}
+        if 'toolset' in inputs:
+            labels['dev-pair.codex.toolset'] = toolset_identity(inputs['toolset'])
         if self.rpm_cache:
             labels['dev-pair.rpm-cache'] = self.rpm_cache[1]
         rows = json.loads(self.engine('image', 'inspect', 'sha256:' + sealed), object_pairs_hook=fedora_oci.unique)

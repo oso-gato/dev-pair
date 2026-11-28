@@ -67,19 +67,16 @@ def local_predecessor(producer, root, identity, index):
 
 
 def read_part(producer, root, index, role):
-    from platform_release import portable_image, publication_evidence
-    from platform_release_protocol import COMPONENT, image_record
+    from platform_release import part_record, portable_image
+    from platform_release_protocol import COMPONENT
 
     transfer = index['transports'][role]['files']['part.json']
     path = root / role / 'part.json'
     part = metadata(producer, path, transfer['sha256'])
     n.require(path.stat().st_size == transfer['bytes'], 'release part metadata length changed')
-    db.fields(part, 'schema image oci_manifest_sha256 producer', 'platform image part')
-    image = image_record(part['image'])
-    n.require(type(part['schema']) is int and part['schema'] == 1 and image['role'] == role,
-              'release part role or schema differs')
-    publication_evidence(image, part['producer'])
     component = index['components'][COMPONENT[role]]
+    image = part_record(part, component, index['publisher_run'])
+    n.require(image['role'] == role, 'release part role differs')
     n.require(portable_image(part, component if role != 'devbox' else None) == component,
               'protected image part differs from the portable release')
     return part
@@ -96,6 +93,8 @@ def stage_source(producer, base_root, base_index):
     required = ('tools/native_placements.py', 'tools/native_placement_release.py', 'tools/platform_release.py',
                 'tools/platform_release_protocol.py', 'tools/platform_release_install.py', 'tools/bootstrap.py',
                 'tools/gptbox.py', 'tools/fedora_oci.py', 'tools/fedora_rpm_cache.py', 'tools/native_io.py', *n.ENTRY_FILES)
+    if 'tools/codex_toolset.py' in files:
+        required += ('tools/codex_toolset.py',)
     staged = {}
     for name in required:
         raw = producer.protected_bytes(n.SOURCE / name, 4 * 1024 ** 2)
@@ -252,6 +251,17 @@ def verify_inner(item, end):
               and inputs['context_sha256'] == item.inner['context_sha256'] and inputs['distrobox_sha'] == db.DISTROBOX
               and inputs['files']['/opt/dev-pair/bin/codex'] == item.tooling['codex_sha256'],
               'immutable development inputs do not bind protected role and tooling')
+    if 'codex_toolset_sha256' in item.tooling:
+        from gptbox import toolset_identity, toolset_image_files
+
+        toolset = inputs['toolset']
+        n.require(toolset_identity(toolset) == item.tooling['codex_toolset_sha256']
+                  and toolset['binary']['sha256'] == item.tooling['codex_sha256']
+                  and toolset['version'] == item.tooling['codex_version']
+                  and all(inputs['files'].get(name) == value for name, value in toolset_image_files(toolset).items()),
+                  'immutable development inputs differ from the admitted signed toolset')
+    else:
+        n.require('toolset' not in inputs, 'legacy development image has undeclared signed tooling')
 
 
 def previous_installed(producer, item):

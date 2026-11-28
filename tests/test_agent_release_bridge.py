@@ -8,9 +8,11 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import agent_release_bridge as bridge
+import platform_release_intake as intake
 import platform_release_protocol as protocol
 
 SOURCE = '1' * 40
@@ -145,6 +147,76 @@ class LocalSite(bridge.Site):
 
 
 class AgentBridgeTests(unittest.TestCase):
+    def test_nightly_retains_verified_proposal_without_using_partial_publication(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            site = LocalSite(directory, release(10, '0.169.0', 'd', 'e'))
+            site.discover = bridge.Site.discover.__get__(site)
+            now = timestamp(27, 21)
+            site.publisher_rows = [(timestamp(27, 19), 42, 'completed', 'success')]
+            inventory = {'total_count': 1, 'artifacts': [{'name': f'agent-tooling-{SOURCE}', 'id': 3, 'expired': False,
+                         'digest': 'sha256:' + 'f'*64, 'size_in_bytes': 128}]}
+            def job(name, conclusion):
+                return {'name': name, 'conclusion': conclusion, 'status': 'completed',
+                        'run_id': 42, 'run_attempt': 1, 'head_sha': SOURCE}
+            jobs = {'total_count': 3, 'jobs': [job('resolve', 'success'), job('agent', 'skipped'), job('publish', 'skipped')]}
+            detail = run_row(42, timestamp(27, 19))
+
+            def api(endpoint, _end):
+                if endpoint.endswith('attempts/1/jobs?per_page=8'):
+                    return jobs
+                if endpoint.endswith('artifacts?per_page=100'):
+                    return inventory
+                self.assertEqual(endpoint, 'actions/runs/42')
+                return detail
+
+            download = mock.Mock(side_effect=AssertionError('proposal must not fetch a release subject'))
+            site.intake = SimpleNamespace(release=intake.release, ZIP_OVERHEAD=intake.ZIP_OVERHEAD,
+                                          artifacts=intake.artifacts, checked_run=intake.checked_run,
+                                          fetch_artifact=download, read_api=api)
+            result = site.nightly(now)
+            self.assertEqual(result, {'status': 'proposal-only', 'run': 42, 'proposal_source_sha': SOURCE})
+            retained = site.nightly(timestamp(28, 1))
+            self.assertEqual(retained['retained_codex_version'], '0.169.0')
+            self.assertEqual(retained['status'], 'proposal-only')
+            self.assertNotIn('proposal_profile', retained)
+            self.assertFalse(site.offer.exists())
+            self.assertEqual(site.trace, [])
+            download.assert_not_called()
+            del jobs['jobs'][1]['run_attempt']
+            self.assertEqual(site.nightly(now), result)
+            for bad in (True, 1.0, 2):
+                jobs['jobs'][1]['run_attempt'] = bad
+                with self.assertRaisesRegex(bridge.BridgeError, 'differs from the verified'):
+                    site.nightly(now)
+            del jobs['jobs'][1]['run_attempt']
+            for field, bad in (('event', 'workflow_dispatch'), ('created_at', '2026-11-27T00:00:00Z'), ('id', 42.0), ('run_attempt', True)):
+                old = detail[field]
+                detail[field] = bad
+                with self.assertRaises(bridge.BridgeError):
+                    site.nightly(now)
+                detail[field] = old
+            for count in (True, 1.0):
+                inventory['total_count'] = count
+                with self.assertRaisesRegex(bridge.BridgeError, 'inventory count'):
+                    site.nightly(now)
+            inventory['total_count'] = 1
+            jobs['total_count'] = 3.0
+            with self.assertRaisesRegex(bridge.BridgeError, 'invalid proposal job inventory'):
+                site.nightly(now)
+            jobs['total_count'] = 3
+            jobs['jobs'][1]['conclusion'] = 'success'
+            with self.assertRaisesRegex(bridge.BridgeError, 'did not intentionally skip'):
+                site.nightly(now)
+            jobs['jobs'][1]['conclusion'] = 'skipped'
+            jobs['jobs'][1]['head_sha'] = '0' * 40
+            with self.assertRaisesRegex(bridge.BridgeError, 'differs from the verified'):
+                site.nightly(now)
+            inventory['artifacts'][0]['name'] = f'platform-subjects-{SOURCE}'
+            with self.assertRaisesRegex(bridge.BridgeError, 'invalid scoped proposal cache'):
+                site.nightly(now)
+            self.assertFalse(site.offer.exists())
+
     def test_preflight_requires_current_read_shape_and_accepts_empty_workflow_lists(self):
         end = time.monotonic() + 10
         checked = []

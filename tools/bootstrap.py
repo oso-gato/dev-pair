@@ -2936,12 +2936,18 @@ class Bootstrap:
 
     def build_gptbox(self, context, expected):
         tool, source, manifest = self.validate_gptbox_context(context, expected)
+        paired = tool.paired_files(manifest)
+        toolset_sha = None
+        if paired:
+            profile = tool.fedora_oci._public_inputs().codex_toolset
+            toolset_sha = profile.sha(profile.canonical(manifest['toolset']))
         try:
             stage = f'/var/lib/dev-pair/artifacts/gptbox/{expected}'
             self.directory('/var/lib/dev-pair/artifacts', mode=0o755)
             self.directory('/var/lib/dev-pair/artifacts/gptbox', mode=0o755)
             self.directory(stage, mode=0o755)
-            for name in ('inputs.json', 'codex', 'Containerfile', 'candidate.json', *tool.fedora_oci.FILES):
+            extra = tuple(name for name in paired if name != 'codex')
+            for name in ('inputs.json', 'codex', 'Containerfile', 'candidate.json', *tool.fedora_oci.FILES, *extra):
                 data = (source / name).read_bytes()
                 # All four files are public build inputs, never credentials or writable home state.
                 target = self.path(stage) / name
@@ -2998,6 +3004,7 @@ class Bootstrap:
         if prior:
             if (prior.get('context_sha256') != expected or prior.get('source_sha') != manifest['source_sha']
                     or prior.get('base_image') != manifest['fedora']['image'] or prior.get('codex_sha256') != manifest['codex']['sha256']
+                    or prior.get('codex_toolset_sha256') != toolset_sha
                     or not re.fullmatch(r'(?:sha256:)?[0-9a-f]{64}', prior.get('image_id', ''))):
                 raise Blocked('protected gptbox completion record conflicts')
             inspect = candidate_execute(*base, 'image', 'inspect', prior['image_id'], ok=(0, 125))
@@ -3050,6 +3057,8 @@ class Bootstrap:
                       'dev-pair.codex.version': manifest['codex']['version']}
             if any(labels.get(key) != value for key, value in wanted.items()):
                 raise ValueError()
+            if labels.get('dev-pair.codex.toolset') != toolset_sha:
+                raise ValueError()
             if image.get('Architecture') != 'amd64' or image.get('Os') != 'linux':
                 raise ValueError()
         except (KeyError, TypeError, ValueError):
@@ -3062,6 +3071,8 @@ class Bootstrap:
                   'distrobox_assembled': False, 'runtime_validated': False,
                   'fedora_base': import_proof if not prior else prior.get('fedora_base'),
                   'logical_storage':self.storage_observer().logical(image)}
+        if toolset_sha is not None:
+            record['codex_toolset_sha256'] = toolset_sha
         self.atomic(record_path, json.dumps(record, sort_keys=True, indent=2) + '\n')
         self.observe_storage('prepared-image',manifest['source_sha'],expected,image_id)
         return record

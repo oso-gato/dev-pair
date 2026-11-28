@@ -17,6 +17,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import codex_toolset
 import job_protocol as protocol
 from ledger_recovery import backup, restore, read_private, sync_directory, trusted_directory, write_private
 from session_controller import Observer, Registry, ROLES, STANDARDS, canonical, digest, loads, require, session, sha, token
@@ -124,6 +125,9 @@ def checked_release(value):
         if name == 'maintenance-agent' and 'platform_sha256' in component:
             fields += ' platform_sha256'
             digest(component['platform_sha256'])
+        if agent and 'codex_toolset_sha256' in component:
+            fields += ' codex_toolset_sha256'
+            digest(component['codex_toolset_sha256'])
         protocol.fields(component, fields)
         protocol.digest(component['source_revision'], 40)
         digest(component['config_sha256'])
@@ -131,6 +135,8 @@ def checked_release(value):
         if agent:
             require(type(component['codex_version']) is str and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', component['codex_version']),
                     'release does not name a stable Codex version')
+    require(components['maintenance-agent'].get('codex_toolset_sha256') == components['development-agent'].get('codex_toolset_sha256'),
+            'release agents disagree on their signed Codex toolset')
     require(value['config_sha256'] == components['host']['config_sha256'], 'host release configuration mismatch')
     return value
 
@@ -1004,7 +1010,7 @@ class Renewal:
         keys = ('target_sha256', 'previous_sha256')
         work = {}
         for selector in keys:
-            self.runtime_readiness(state, state['request'][selector], registries)
+            self.runtime_readiness(state, state['request'][selector], registries, inventory['sessions'])
         for key in registries:
             role, job = key.split('/')
             binding = registries[key].meta['binding']
@@ -1336,7 +1342,7 @@ class Renewal:
             return state
 
     def rollback_readiness(self, state, previous, inventory, registries):
-        self.runtime_readiness(state, previous, registries)
+        self.runtime_readiness(state, previous, registries, inventory['sessions'])
         if 'continuity_funds' not in state:
             return  # In-progress legacy journals already have their separately checked protected grants.
         totals = {}
@@ -1356,12 +1362,20 @@ class Renewal:
                     type(approval['remaining_microusd']) is int and approval['remaining_microusd'] >= total,
                     'authoritative fallback budget cannot cover recovery')
 
-    def runtime_readiness(self, state, reference, registries):
+    def runtime_readiness(self, state, reference, registries, sessions):
         payload = self.payload(state, reference)
+        components = payload['release']['components']
+        for saved in sessions:
+            role, job = saved['role'], saved['job']
+            if 'codex_toolset_sha256' in components[role + '-agent']:
+                binding = registries[role + '/' + job].meta['binding']
+                require((binding['provider'], binding['model'], binding['effort']) ==
+                        ('gptbox', codex_toolset.MODEL, codex_toolset.EFFORT),
+                        'active session model or effort is outside the selected Codex tooling profile')
         jobs = [('maintenance', 'gptbox-probe')]
         jobs.extend(('development', key.split('/')[1]) for key in registries if key.startswith('development/'))
         for role, job in jobs:
-            selected = payload['release']['components'][role + '-agent']
+            selected = components[role + '-agent']
             proof = self.driver.invoke('preflight-runtime', {**payload, 'role': role, 'job': job})
             require(proof == {'role': role, 'job': job, 'artifact_sha256': selected['artifact_sha256']},
                     'role artifact preflight identity changed')

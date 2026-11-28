@@ -353,7 +353,7 @@ class PlatformReleaseTests(unittest.TestCase):
         self.assertNotIn('id-token:', text.split('  publish:\n', 1)[0])
         self.assertNotIn('pull_request', text)
         self.assertNotIn('secrets.', text)
-        self.assertEqual(text.count('retention-days: 1'), 3)
+        self.assertEqual(text.count('retention-days: 1'), 4)
         self.assertNotIn('platform_release', (ROOT / '.github/workflows/fedora-vm.yml').read_text())
 
     def test_latest_stable_gate_checks_real_upstream_release_shape(self):
@@ -363,6 +363,43 @@ class PlatformReleaseTests(unittest.TestCase):
         for field, value in (('draft', 0), ('prerelease', True), ('tag_name', 'rust-v1.0.0-beta.1'), ('html_url', 'https://example.invalid')):
             with self.assertRaises(protocol.Blocked):
                 publisher.stable_version(protocol.canonical({**raw, field: value}))
+
+    def test_full_admission_uses_exact_reviewed_pair_and_counts_the_tooling_cache(self):
+        public = publisher.public_inputs
+        profile = public.codex_toolset
+        reviewed = {'schema': 2, 'kind': 'dev-pair-verified-codex-toolset-proposal', 'reviewed_source_sha': self.source,
+                    'toolset': profile.qualified(),
+                    'assets': {name: {'bytes': row[2], 'sha256': row[3]} for name, row in profile.ASSETS.items()},
+                    'verification_sha256': {'codex': 'a' * 64, profile.COMPANION: 'b' * 64}, 'cached_assets': []}
+        output, tooling = self.root / 'env-output', self.root / 'full-tooling'
+        output.touch()
+        wanted = publisher.TRANSPORT_BUDGET + refresh.TOOLING_CACHE_BUDGET
+        env = self.for_push(PREVIOUS='initial', ARTIFACT_BYTES=str(wanted), GITHUB_OUTPUT=str(output))
+        with (mock.patch.dict(os.environ, env, clear=True), mock.patch.object(publisher, 'source_checkout'),
+              mock.patch.object(publisher, 'official_version', return_value=profile.VERSION) as upstream,
+              mock.patch.object(refresh, 'resolve', return_value=reviewed) as resolver):
+            publisher.admit(self.source, tooling)
+            resolver.assert_called_once_with(tooling, self.source, seconds_limit=220)
+            self.assertIn('paired-tooling=true', output.read_text())
+            resolver.reset_mock()
+            os.environ['ARTIFACT_BYTES'] = str(wanted - 1)
+            with self.assertRaisesRegex(protocol.Blocked, 'quota does not cover'):
+                publisher.admit(self.source, tooling)
+            os.environ['ARTIFACT_BYTES'] = str(wanted)
+            upstream.return_value = '0.173.0'
+            with self.assertRaisesRegex(protocol.Blocked, 'review the signed full platform tooling'):
+                publisher.admit(self.source, tooling)
+            resolver.assert_not_called()
+        selected = publisher.tooling_row(reviewed)
+        partial = self.root / publisher.artifact_name('maintenance', self.source)
+        partial.mkdir()
+        publisher.write_json(partial / 'part.json', {'schema': 1, 'image': {}, 'oci_manifest_sha256': 'a' * 64, 'producer': {}})
+        for agent, flags in ((False, {}), (True, {'site_chain': True, 'base': 'c' * 64})):
+            output = self.root / f'unqualified-{agent}'
+            with self.assertRaisesRegex(protocol.Blocked, 'unexpected release record shape'):
+                publisher.assemble(self.root, output, self.source, 123, None if agent else 'initial', wanted,
+                                   agent=agent, tooling=selected, **flags)
+            self.assertFalse(output.exists())
 
     def test_refresh_admits_only_exact_fixed_schedule_or_dispatch_for_both_agents(self):
         env = self.for_push(GITHUB_EVENT_NAME='schedule',
@@ -441,8 +478,32 @@ class PlatformReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(protocol.Blocked, 'official release metadata exceeds'):
                 publisher.official_version()
 
+    def test_full_tooling_cache_is_only_a_bounded_auxiliary_for_paired_subjects(self):
+        names = [publisher.artifact_name(part, self.source) for part in (*protocol.ROLES, 'host', 'subjects')]
+        extra = 'full-tooling-' + self.source
+        inventory = [{'name': name, 'id': i, 'expired': False, 'digest': 'sha256:' + 'a' * 64, 'size_in_bytes': 8192}
+                     for i, name in enumerate([*names, extra], 1)]
+        old = {'kind': 'dev-pair-platform-release', 'source_sha': self.source, 'components': {'maintenance-agent': {}}}
+        paired = {**old, 'components': {'maintenance-agent': {'codex_toolset_sha256': 'a' * 64}}}
+        legacy = intake.artifacts({'artifacts': inventory[:-1], 'total_count': 5}, self.source, False)
+        expanded = intake.artifacts({'artifacts': inventory, 'total_count': 6}, self.source, False)
+        intake.verify_full_tooling_inventory(legacy, old)
+        intake.verify_full_tooling_inventory(expanded, paired)
+        for rows, signed in ((legacy, paired), (expanded, old)):
+            with self.assertRaisesRegex(protocol.Blocked, 'attested paired baseline'):
+                intake.verify_full_tooling_inventory(rows, signed)
+        inventory[-1]['size_in_bytes'] = publisher.public_inputs.TOOLING_CACHE_LIMIT + intake.ZIP_OVERHEAD + 1
+        with self.assertRaisesRegex(protocol.Blocked, 'cache transport exceeds'):
+            intake.artifacts({'artifacts': inventory, 'total_count': 6}, self.source, False)
+        inventory[-1].update(size_in_bytes=8192, name='foreign-tooling-' + self.source)
+        with self.assertRaisesRegex(protocol.Blocked, 'closed release package'):
+            intake.artifacts({'artifacts': inventory, 'total_count': 6}, self.source, False)
+
     def test_newer_signed_stable_carries_exact_public_inputs_for_both_role_builds(self):
-        raw = self.upstream_metadata().replace(b'rust-v0.169.0', b'rust-v0.170.0')
+        row = json.loads(self.upstream_metadata().replace(b'rust-v0.169.0', b'rust-v0.170.0'))
+        companion = publisher.public_inputs.codex_toolset.COMPANION
+        row['assets'] = [asset for asset in row['assets'] if not asset['name'].startswith(companion)]
+        raw = json.dumps(row).encode()
         resolver = mock.Mock()
         resolver.open.side_effect = lambda *_args, **_kwargs: self.response(raw)
         prior = self.root / 'current-selection'
@@ -481,6 +542,80 @@ class PlatformReleaseTests(unittest.TestCase):
         self.assertEqual(args[args.index('--certificate-github-workflow-sha') + 1], source)
         self.assertEqual(publisher.tooling_row(proposal), {'codex_version': version, 'codex_source_sha': source, 'codex_sha256': binary})
         self.assertEqual(prior.read_text(), 'retained exact previous release')
+        outputs = self.root / 'action-output'
+        event = self.for_push(GITHUB_EVENT_NAME='schedule', GITHUB_OUTPUT=str(outputs),
+                              GITHUB_WORKFLOW_REF=publisher.REPOSITORY + '/' + builder.AGENT_WORKFLOW + '@refs/heads/main',
+                              BASE_PLATFORM='b' * 64, ARTIFACT_BYTES=str(publisher.AGENT_BUDGET + refresh.TOOLING_CACHE_BUDGET))
+        Path(event['GITHUB_EVENT_PATH']).write_bytes(protocol.canonical({'schedule': builder.AGENT_SCHEDULE}))
+        cli = ['platform_tooling_refresh.py', '--source', self.source, '--output', str(output), '--actions']
+        with (mock.patch.dict(os.environ, event, clear=True), mock.patch.object(sys, 'argv', cli),
+              mock.patch.object(refresh, 'resolve', return_value=verified), redirect_stdout(io.StringIO()) as messages):
+            refresh.main()
+        self.assertIn('TOOLING_REFRESH_DEFERRED', messages.getvalue())
+        self.assertIn('tooling-verified=true\n', outputs.read_text())
+        self.assertIn('tooling-build-eligible=false\n', outputs.read_text())
+        self.assertEqual(publisher.readonly_json(output / 'tooling.json')[1], verified)
+        self.assertFalse(publisher.public_inputs.nightly_build_eligible({**verified, 'approved_pins_match': True}))
+
+    def test_later_paired_offer_uses_both_exact_assets_and_derives_stock_profile(self):
+        profile = publisher.public_inputs.codex_toolset
+        version, upstream = '0.173.0', 'e' * 40
+        tag = 'rust-v' + version
+        prefix = 'https://github.com/openai/codex/releases/download/' + tag
+        binaries = {}
+        parts = {}
+        elf = b'\x7fELF\x02\x01' + bytes(12) + b'\x3e\x00'
+        for binary, archive, bundle in (('codex', 'archive', 'bundle'),
+                                        (profile.COMPANION, 'companion_archive', 'companion_bundle')):
+            binaries[binary] = elf + binary.encode()
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode='w:gz') as output:
+                member = tarfile.TarInfo(binary + '-x86_64-unknown-linux-musl')
+                member.size = len(binaries[binary])
+                output.addfile(member, io.BytesIO(binaries[binary]))
+            parts[archive] = buf.getvalue()
+            parts[bundle] = (binary + ' signature').encode()
+        assets = [{'name': profile.ASSETS[part][0], 'state': 'uploaded', 'size': len(data),
+                   'browser_download_url': prefix + '/' + profile.ASSETS[part][0],
+                   'digest': 'sha256:' + profile.sha(data)} for part, data in parts.items()]
+        row = {'id': 4321, 'assets': assets}
+        catalog = profile.canonical({'models': [{'slug': profile.MODEL, 'tool_mode': 'code_mode_only',
+                                                'use_responses_lite': True, 'supported_reasoning_levels': [{'effort': profile.EFFORT}]}]})
+        observed = []
+
+        def acquire(_opener, destination, _identity, _end, _cache):
+            data = b'pinned cosign' if destination.name == 'cosign' else parts[destination.name]
+            destination.write_bytes(data)
+            return {'sha256': profile.sha(data), 'bytes': len(data), 'reused': False}
+
+        def signature(_work, _verifier, bundle, binary, exact_tag, source, _end):
+            self.assertEqual((exact_tag, source), (tag, upstream))
+            self.assertEqual(binary.read_bytes(), binaries[binary.name])
+            self.assertEqual(bundle.read_bytes(), (binary.name + ' signature').encode())
+            observed.append(binary.name)
+            return profile.sha(bundle.read_bytes())
+
+        def export(binary, identity, _work):
+            self.assertEqual(observed, ['codex'])
+            self.assertEqual(identity, {'bytes': len(binaries['codex']), 'sha256': profile.sha(binary.read_bytes())})
+            return catalog
+
+        with (
+            mock.patch.object(refresh.release, 'source_checkout'),
+            mock.patch.object(refresh, 'latest', return_value=(row, tag, version)),
+            mock.patch.object(refresh, 'commit_for_tag', return_value=upstream),
+            mock.patch.object(refresh, 'acquire', side_effect=acquire),
+            mock.patch.object(refresh, 'verify_signature', side_effect=signature),
+            mock.patch.object(profile, 'catalog_output', side_effect=export),
+        ):
+            verified = refresh.resolve(self.root / 'paired', self.source)
+            self.assertEqual(observed, ['codex', profile.COMPANION])
+            self.assertEqual(verified['toolset']['version'], version)
+            self.assertEqual(verified['toolset']['catalog'], profile.project_catalog(catalog)[1])
+            row['assets'].pop()
+            with self.assertRaisesRegex(protocol.Blocked, 'absent or ambiguous'):
+                refresh.resolve(self.root / 'missing-companion-signature', self.source)
+            self.assertFalse((self.root / 'missing-companion-signature').exists())
 
     def test_reports_identify_actual_workflow_trigger_role_limits_and_transfer_policy(self):
         for event, role, workflow in (

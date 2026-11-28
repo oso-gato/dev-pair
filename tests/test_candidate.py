@@ -252,6 +252,7 @@ class NonFixturePreparationTests(unittest.TestCase):
         self.script.write_bytes(self.source)
         (self.repo / 'tools/fedora_oci.py').write_bytes((ROOT / 'tools/fedora_oci.py').read_bytes())
         (self.repo / 'tools/public_inputs.py').write_bytes((ROOT / 'tools/public_inputs.py').read_bytes())
+        (self.repo / 'tools/codex_toolset.py').write_bytes((ROOT / 'tools/codex_toolset.py').read_bytes())
         self.git('init', '--quiet')
         self.git('add', 'tools')
         self.git('commit', '--quiet', '-m', 'Synthetic matching source for offline tests')

@@ -569,6 +569,16 @@ def cache_member(name):
 
 
 def audit_layer(stream, maximum, end):
+    def inspect(name, entry, link, _size, _body):
+        require(not cache_member(name) or entry.isdir(), 'construction RPM cache entered OCI history')
+        if entry.islnk() or entry.issym():
+            target = link if entry.islnk() else posixpath.join(posixpath.dirname(name), link)
+            require(not cache_member(target), 'construction RPM cache link entered OCI history')
+
+    return inspect_layer(stream, maximum, end, inspect)
+
+
+def inspect_layer(stream, maximum, end, inspect, *, ownership=False):
     checksum = hashlib.sha256()
     expanded = 0
 
@@ -593,7 +603,7 @@ def audit_layer(stream, maximum, end):
             return 'sha256:' + checksum.hexdigest(), expanded
         entry = tarfile.TarInfo.frombuf(header, 'utf-8', 'strict')
         if entry.type in (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK):
-            require(0 < entry.size <= 65536 and len(extensions) <= 3, 'oversized OCI archive metadata')
+            require(0 < entry.size <= 65536 and len(extensions) <= (5 if ownership else 3), 'oversized OCI archive metadata')
             body = read(entry.size)
             if entry.type in (tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK):
                 key = 'path' if entry.type == tarfile.GNUTYPE_LONGNAME else 'linkpath'
@@ -602,7 +612,7 @@ def audit_layer(stream, maximum, end):
                 require(not any(padding), 'invalid OCI archive long path padding')
                 extensions[key] = name.decode('utf-8')
             else:
-                selected = pax_identity(body)
+                selected = pax_identity(body, ownership=ownership)
                 require(not selected if entry.type == tarfile.XGLTYPE else not selected.keys() & extensions.keys(),
                         'ambiguous OCI archive extended identity')
                 extensions.update(selected)
@@ -614,21 +624,21 @@ def audit_layer(stream, maximum, end):
         name = extensions.get('path', entry.name)
         require(name and '\0' not in name and '..' not in PurePosixPath(name).parts,
                 'unsafe OCI archive layer path')
-        require(not cache_member(name) or entry.isdir(), 'construction RPM cache entered OCI history')
-        if entry.islnk() or entry.issym():
-            link = extensions.get('linkpath', entry.linkname)
-            target = link if entry.islnk() else posixpath.join(posixpath.dirname(name), link)
-            require(not cache_member(target), 'construction RPM cache link entered OCI history')
         size = int(extensions.get('size', entry.size))
+        link = extensions.get('linkpath', entry.linkname)
+        entry.uid = int(extensions.get('uid', entry.uid))
+        entry.gid = int(extensions.get('gid', entry.gid))
         extensions.clear()
         require(0 <= size <= maximum - expanded and (entry.isreg() or size == 0), 'invalid OCI layer member size')
-        for offset in range(0, size, 1024 * 1024):
-            read(min(size - offset, 1024 * 1024))
+        body = (read(min(size - offset, 1024 * 1024)) for offset in range(0, size, 1024 * 1024))
+        inspect(name, entry, link, size, body)
+        for _ in body:
+            pass
         require(read(-size % 512) == bytes(-size % 512), 'invalid OCI archive file padding')
     raise ValueError('OCI cache history layer entry limit exceeded')
 
 
-def pax_identity(body):
+def pax_identity(body, *, ownership=False):
     selected = {}
     offset = 0
     for _ in range(128):
@@ -640,10 +650,10 @@ def pax_identity(body):
         require(separator + 2 < finish <= len(body) and body[finish - 1] == 10, 'invalid OCI PAX record')
         key, sep, value = body[separator + 1:finish - 1].partition(b'=')
         require(key and sep and not key.startswith(b'GNU.sparse'), 'unsupported OCI PAX record')
-        if key in (b'path', b'linkpath', b'size'):
+        if key in (b'path', b'linkpath', b'size') or ownership and key in (b'uid', b'gid'):
             key = key.decode('ascii')
             require(key not in selected and value and b'\0' not in value
-                    and (key != 'size' or len(value) <= 16 and value.isdigit()),
+                    and (key in ('path', 'linkpath') or len(value) <= 16 and value.isdigit()),
                     'invalid OCI PAX member identity')
             selected[key] = value.decode('utf-8')
         offset = finish

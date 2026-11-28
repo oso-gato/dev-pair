@@ -21,7 +21,7 @@ policy=codex_state.generated_policy();layout=codex_state.layout()
 corpus=startup_delivery.synthetic('a'*40)
 assert json.loads(corpus.output())
 assert corpus.receipt()['mode']=='synthetic-fixture'
-modules={name:sys.modules[name] for name in ('codex_tools','session_helper','session_controller','job_protocol','ledger_recovery','startup_delivery','codex_state','public_inputs','fedora_oci')}
+modules={name:sys.modules[name] for name in ('codex_tools','session_helper','session_controller','job_protocol','ledger_recovery','startup_delivery','codex_state','public_inputs','fedora_oci','codex_toolset')}
 assert all(pathlib.Path(module.__file__).resolve().parent==root for module in modules.values())
 print(json.dumps({'module_names':sorted(modules),'only_staged_modules':True,'policy':bool(policy),'layout':bool(layout),'synthetic_startup':True,'hashes':{name+'.py':hashlib.sha256(pathlib.Path(module.__file__).read_bytes()).hexdigest() for name,module in modules.items()}},sort_keys=True))
 '''
@@ -47,7 +47,7 @@ class StagedDependencyTests(unittest.TestCase):
     def test_one_fixed_readonly_source_selection_binds_snapshot_mount_and_identity_hash(self):
         files=s.stage_session_sources(self.stage,time.monotonic()+3)
         self.assertEqual(set(files),{'worker.py',*s.SESSION_MODULES})
-        sources=dict(s.session_sources());self.assertEqual(len(sources),10)
+        sources=dict(s.session_sources());self.assertEqual(len(sources),11)
         for name,path in files.items():
             self.assertEqual(path.read_bytes(),sources[name].read_bytes());self.assertEqual(path.stat().st_mode&0o777,0o444)
         mounted=s.session_source_mounts(files);self.assertEqual(len(mounted),3*len(files))

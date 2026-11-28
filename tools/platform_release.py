@@ -28,7 +28,7 @@ from platform_release_protocol import (
 )
 
 REPOSITORY = 'oso-gato/dev-pair'
-CODEX_VERSION = '0.169.0'
+CODEX_VERSION = public_inputs.CODEX_VERSION
 SOURCE = Path(__file__).resolve().parent.parent
 HOST_FILES = 256
 ASSEMBLY_SECONDS = 720
@@ -130,7 +130,15 @@ def official_version():
     return stable_version(raw)
 
 
-def admit(source):
+def reviewed_full_tooling(tooling, source):
+    public_inputs.tooling_record(tooling, source)
+    require(tooling['schema'] == 2 and tooling['toolset'] == public_inputs.codex_toolset.qualified(),
+            'full platform requires the reviewed signed tooling baseline')
+    public_inputs.check_reviewed_release(tooling)
+    return tooling
+
+
+def admit(source, tooling_output=None):
     from platform_release_ci import admitted_push
 
     admitted_push(source, os.environ)
@@ -147,12 +155,19 @@ def admit(source):
     except ValueError:
         raise Blocked('protected Actions artifact quota approval is unavailable') from None
     require(TRANSPORT_BUDGET <= quota, 'protected Actions artifact quota does not cover bounded one-day retention')
-    require(official_version() == CODEX_VERSION,
-            'official stable Codex advanced; review the signed build-input pins before building')
     output = Path(os.environ['GITHUB_OUTPUT'])
     require(output.is_absolute() and output.resolve(strict=True) == output, 'Actions approval output unavailable')
+    latest = official_version()
+    paired = latest != CODEX_VERSION
+    if paired:
+        from platform_tooling_refresh import TOOLING_CACHE_BUDGET, resolve
+
+        require(tooling_output is not None and latest == public_inputs.codex_toolset.VERSION,
+                'official stable Codex advanced; review the signed full platform tooling before building')
+        require(TRANSPORT_BUDGET + TOOLING_CACHE_BUDGET <= quota, 'protected quota does not cover the signed tooling cache')
+        reviewed_full_tooling(resolve(tooling_output, source, seconds_limit=220), source)
     with output.open('a') as stream:
-        stream.write(f'previous={previous}\nartifact-bytes={quota}\n')
+        stream.write(f'previous={previous}\nartifact-bytes={quota}\npaired-tooling={str(paired).lower()}\n')
 
 
 def host_member(name):
@@ -296,6 +311,9 @@ def image_archive(path, image, end, tooling=None, *, layer_audit=None):
                            else (tooling['codex_version'], tooling['codex_sha256']))
         expected.update({'dev-pair.context': image['context_sha256'], 'dev-pair.codex.version': version,
                          'dev-pair.codex.sha256': binary})
+        profile = None if tooling is None else tooling.get('codex_toolset_sha256')
+        require(type(labels) is dict and labels.get('dev-pair.codex.toolset') == profile,
+                'archived image signed toolset differs from the selected portable component')
     require(type(labels) is dict and all(labels.get(key) == value for key, value in expected.items()),
             'archived image labels differ from the fixed Fedora/platform/source target')
     return hex_id(manifest.removeprefix('sha256:'))
@@ -304,27 +322,50 @@ def image_archive(path, image, end, tooling=None, *, layer_audit=None):
 def tooling_row(tooling):
     if tooling is None:
         return None
-    return {'codex_version': tooling['version'], 'codex_source_sha': tooling['source_sha'],
-            'codex_sha256': tooling['binary']['sha256']}
+    paired = tooling['schema'] == 2
+    selected = tooling['toolset'] if paired else tooling
+    row = {'codex_version': selected['version'], 'codex_source_sha': selected['source_sha'],
+           'codex_sha256': selected['binary']['sha256']}
+    if paired:
+        profile = public_inputs.codex_toolset
+        row['codex_toolset_sha256'] = profile.sha(profile.canonical(profile.validate(selected)))
+    return row
 
 
-def write_image_part(directory, image, proof, end, tooling=None, *, layer_audit=None):
+def part_record(part, tooling=None, run=None):
+    paired = tooling is not None and 'codex_toolset_sha256' in tooling
+    fields(part, 'schema image oci_manifest_sha256 producer' + (' qualification' if paired else ''))
+    require(type(part['schema']) is int and part['schema'] == (2 if paired else 1), 'protected image part schema differs')
+    image = image_record(part['image'])
+    manifest = hex_id(part['oci_manifest_sha256'])
+    publication_evidence(image, part['producer'])
+    if paired:
+        from stock_qualification import validate_receipt
+
+        require(image['role'] in ROLES[:2], 'stock qualification is restricted to the two agent roles')
+        validate_receipt(part['qualification'], image, manifest, tooling, run)
+    return image
+
+
+def write_image_part(directory, image, proof, end, tooling=None, *, layer_audit=None, qualify=None, run=None):
     image_record(image)
     publication_evidence(image, proof)
     audit = {'layer_audit': layer_audit} if layer_audit else {}
     manifest = image_archive(directory / archive_name(image['role']), image, end, tooling, **audit)
     data = {'schema': 1, 'image': image, 'oci_manifest_sha256': manifest, 'producer': proof}
+    if tooling is not None and 'codex_toolset_sha256' in tooling:
+        require(qualify is not None and run is not None, 'paired publication requires its protected stock role measurement')
+        data.update(schema=2, qualification=qualify(image, manifest, proof, tooling, run, end))
+    part_record(data, tooling, run)
     write_json(directory / PART_FILE, data)
     return data
 
 
-def validate_image_part(directory, role, source, end, tooling=None):
+def validate_image_part(directory, role, source, end, tooling=None, *, run=None):
     raw, part = readonly_json(directory / PART_FILE)
-    fields(part, 'schema image oci_manifest_sha256 producer')
-    image = image_record(part['image'])
-    require(type(part['schema']) is int and part['schema'] == 1 and image['role'] == role and image['source_sha'] == source,
+    image = part_record(part, tooling, run)
+    require(image['role'] == role and image['source_sha'] == source,
             'platform image part source or role differs')
-    publication_evidence(image, part['producer'])
     require(image_archive(directory / archive_name(role), image, end, tooling) == part['oci_manifest_sha256'],
             'platform image manifest digest changed')
     return part, digest(raw)
@@ -347,6 +388,8 @@ def portable_image(part, tooling=None):
         values = tooling or {'codex_version': CODEX_VERSION, 'codex_source_sha': public_inputs.CODEX_SOURCE,
                              'codex_sha256': public_inputs.CODEX_SHA}
         item.update({key: values[key] for key in ('codex_version', 'codex_source_sha', 'codex_sha256')})
+        if 'codex_toolset_sha256' in values:
+            item['codex_toolset_sha256'] = hex_id(values['codex_toolset_sha256'])
     return item
 
 
@@ -355,7 +398,12 @@ def assemble(inputs, output, source, run_id, previous, quota, *, agent=False, ba
     limit = AGENT_BUDGET if agent else TRANSPORT_BUDGET
     require(type(run_id) is int and run_id > 0 and type(quota) is int and limit <= quota,
             'protected Actions artifact quota approval is missing')
-    require(site_chain == (tooling is not None), 'site-chained assembly requires selected release tooling')
+    require(not site_chain or tooling is not None, 'site-chained assembly requires selected release tooling')
+    if tooling is not None and not site_chain:
+        from platform_tooling_refresh import TOOLING_CACHE_BUDGET
+
+        require(not agent and 'codex_toolset_sha256' in tooling and quota >= TRANSPORT_BUDGET + TOOLING_CACHE_BUDGET,
+                'full platform tooling requires exact paired inputs and the bounded tooling cache budget')
     if site_chain:
         require(agent and previous is None, 'site-chained assembly only accepts an agent pair without a CI predecessor')
     else:
@@ -370,8 +418,13 @@ def assemble(inputs, output, source, run_id, previous, quota, *, agent=False, ba
     for role in portable_roles(kind):
         name = artifact_name(role, source)
         directory = inputs / name
-        part, _ = validate_image_part(directory, role, source, end, tooling)
-        components[COMPONENT[role]] = portable_image(part, tooling)
+        selection = tooling if role != 'devbox' else None
+        part, _ = validate_image_part(directory, role, source, end, selection, run=run_id)
+        if 'qualification' in part:
+            from stock_qualification import validate_publisher_sources
+
+            validate_publisher_sources(part['qualification'])
+        components[COMPONENT[role]] = portable_image(part, selection)
         transports[role] = {'name': name, 'files': transport_record(directory, (archive_name(role), PART_FILE), ARCHIVE_LIMIT, end)}
     if not agent:
         name = artifact_name('host', source)
@@ -393,6 +446,7 @@ def main():
     operations = parser.add_subparsers(dest='operation', required=True)
     approval = operations.add_parser('admit')
     approval.add_argument('--source', required=True)
+    approval.add_argument('--tooling-output', type=Path)
     host = operations.add_parser('host')
     host.add_argument('--source', required=True)
     host.add_argument('--output', required=True, type=Path)
@@ -409,17 +463,27 @@ def main():
     build.add_argument('--approved-artifact-bytes', required=True, type=int)
     args = parser.parse_args()
     if args.operation == 'admit':
-        admit(args.source)
+        admit(args.source, args.tooling_output)
     elif args.operation == 'host':
         print(build_host(SOURCE, args.source, args.output))
     else:
-        require(args.site_chain == (args.refresh_tooling is not None), 'site-chained assembly requires verified refresh tooling')
+        require(not args.site_chain or args.refresh_tooling is not None, 'site-chained assembly requires verified refresh tooling')
         tooling = None
         if args.site_chain:
             from platform_release_ci import admitted_refresh
             admitted_refresh(args.source, os.environ)
             source_checkout(SOURCE, args.source)
-            tooling = tooling_row(public_inputs.read_tooling(args.refresh_tooling, args.source))
+            record = public_inputs.read_tooling(args.refresh_tooling, args.source)
+            require(public_inputs.nightly_build_eligible(record), 'verified refresh proposal lacks an admitted build profile')
+            tooling = tooling_row(record)
+        elif args.refresh_tooling is not None:
+            from platform_release_ci import admitted_push
+
+            admitted_push(args.source, os.environ)
+            source_checkout(SOURCE, args.source)
+            record = reviewed_full_tooling(public_inputs.read_tooling(args.refresh_tooling, args.source), args.source)
+            require(official_version() == record['toolset']['version'], 'official stable Codex changed before full publication')
+            tooling = tooling_row(record)
         identity = assemble(args.input, args.output, args.source, args.run_id, args.previous, args.approved_artifact_bytes,
                             agent=args.agent_only, base=args.base_platform, site_chain=args.site_chain, tooling=tooling)
         print(identity)

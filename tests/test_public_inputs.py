@@ -65,6 +65,12 @@ class PublicInputsTests(unittest.TestCase):
         self.assertNotEqual(missing.returncode, 0)
         files = inputs.inventory(clean)
         self.assertTrue(any(item['path'].endswith('.pack') for item in files))
+        inputs.verify_checkout_members(clean, revision, inputs.inventory(clean.parent), self.work)
+        generated = clean / '__pycache__' / 'fixture.cpython-313.pyc'
+        generated.parent.mkdir()
+        generated.write_bytes(b'not a tracked source file')
+        with self.assertRaisesRegex(ValueError, 'file set differs'):
+            inputs.verify_checkout_members(clean, revision, inputs.inventory(clean.parent), self.work)
 
     def test_git_symlink_and_changed_head_reject_before_checkout(self):
         repo, revision, old = self.source_repo()
@@ -155,6 +161,107 @@ class PublicInputsTests(unittest.TestCase):
         self.assertIn('transport integrity', result['verification'])
         self.assertEqual(inputs.inventory(tree), inputs.inventory(self.root / 'extracted'))
         self.assertFalse((self.root / 'extracted/dev-pair/.git/hooks').exists())
+
+    def test_commissioned_fixed_predecessor_uses_only_staged_manifest_dependencies(self):
+        _, payload, manifest, _ = self.fixture_payload()
+        installer = json.loads((ROOT / 'runtime/commissioning/manifest.json').read_bytes())
+        installed = self.root / 'installed'
+        entry = installed / 'usr/libexec/dev-pair/tools/public_inputs.py'
+        for row in installer['files']:
+            if row['feature'] == 'base' and row['target'].startswith('/usr/libexec/dev-pair/tools/'):
+                path = installed / row['target'].lstrip('/')
+                path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / row['source'], path)
+                path.chmod(int(row['mode'], 8))
+        accepted = subprocess.run(
+            [sys.executable, '-IB', str(entry), 'extract', '--payload', str(payload),
+             '--manifest', str(manifest), '--expected-manifest-sha256', inputs.digest(manifest),
+             '--output', str(self.root / 'installed-predecessor')],
+            cwd=installed, env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'},
+            capture_output=True, check=True, timeout=10)
+        self.assertIn('transport integrity', json.loads(accepted.stdout)['verification'])
+
+    def test_paired_fetch_keeps_separate_owned_sources_without_a_second_public_cache(self):
+        fedora, codex, cache = (self.root / name for name in ('signed-fedora', 'signed-codex', 'public-cache'))
+        fedora.mkdir(mode=0o700)
+        codex.mkdir(mode=0o700)
+        (fedora / 'fedora-key').write_bytes(b'fedora')
+        (codex / 'codex.tar.gz').write_bytes(b'codex')
+        assets = {'fedora-key': ('https://invalid', 6, 'a' * 64), 'codex.tar.gz': ('https://invalid', 5, 'b' * 64)}
+        with (mock.patch.object(inputs, 'selected_tooling', return_value=(assets, '0.172.0', 'a' * 40, 'b' * 64, 32)),
+              mock.patch.object(inputs, 'command'),
+              mock.patch.object(inputs, 'snapshot') as snapshot):
+            inputs.fetch_within_limit(cache, fedora, codex_cache=codex, tooling={'schema': 2}, reuse_artifacts=True)
+            snapshot.assert_not_called()
+        self.assertEqual({path.name for path in cache.iterdir()}, {'home', 'distrobox'})
+        self.assertEqual((codex / 'codex.tar.gz').read_bytes(), b'codex')
+        with self.assertRaisesRegex(ValueError, 'cache roots overlap'):
+            inputs.separated_caches(cache, codex, codex, {'schema': 2})
+
+    def test_paired_transport_binds_both_signatures_and_stock_catalog_without_turning_shape_into_qualification(self):
+        tree, payload, manifest, record = self.fixture_payload()
+        profile = inputs.codex_toolset
+        spec = profile.qualified()
+        spec.update(version='0.173.0', tag='rust-v0.173.0')
+        row = {'slug': profile.MODEL, 'tool_mode': 'code_mode_only', 'use_responses_lite': True,
+               'supported_reasoning_levels': [{'effort': profile.EFFORT}]}
+        original = profile.canonical({'models': [row, {'slug': 'another', 'untouched': True}]})
+        transformed = {**row, 'use_responses_lite': False}
+        derived = profile.canonical({'models': [transformed, {'slug': 'another', 'untouched': True}]})
+
+        def info(data):
+            return {'bytes': len(data), 'sha256': profile.sha(data)}
+
+        elf = b'\x7fELF\x02\x01' + bytes(12) + b'\x3e\x00'
+        cli, companion = elf + b'test CLI', elf + b'test companion'
+        cli_bundle, helper_bundle = b'CLI bundle fixture', b'companion bundle fixture'
+        prepared = {'context/codex': cli, 'context/' + profile.COMPANION: companion, 'context/' + profile.CATALOG: derived,
+                    'evidence/codex.sigstore': cli_bundle, 'evidence/' + profile.COMPANION + '.sigstore': helper_bundle,
+                    'evidence/catalog-original.json': original}
+        spec.update(binary=info(cli), companion=info(companion), catalog={
+            'original': info(original), 'derived': info(derived),
+            'original_row_sha256': profile.sha(profile.canonical(row)), 'derived_row_sha256': profile.sha(profile.canonical(transformed)),
+        })
+        tool_assets = {key: {'bytes': asset[2], 'sha256': asset[3]} for key, asset in profile.ASSETS.items()}
+        tool_assets.update(bundle=info(cli_bundle), companion_bundle=info(helper_bundle))
+        proofs = {name: profile.sha(b'Verified OK fixture\n') for name in ('codex', profile.COMPANION)}
+        tooling = {'schema': 2, 'kind': 'dev-pair-verified-codex-toolset-proposal', 'reviewed_source_sha': record['source_sha'],
+                   'toolset': spec, 'assets': tool_assets, 'verification_sha256': proofs, 'cached_assets': []}
+        prepared.update({'evidence/tooling.json': inputs.canonical(tooling),
+                         'evidence/cosign-verification.txt': b'Verified OK fixture\n',
+                         'evidence/companion-verification.txt': b'Verified OK fixture\n',
+                         'evidence/toolset-receipt.json': inputs.canonical({'schema': 1, 'source_sha': record['source_sha'],
+                             'toolset_sha256': profile.sha(profile.canonical(spec)), 'verification_sha256': proofs})})
+        for name, data in prepared.items():
+            (tree / name).write_bytes(data)
+        assets = inputs.selected_tooling(tooling)[0]
+        record.update(version=4, tooling=tooling, artifacts={name: {'url': url, 'bytes': size, 'sha256': sha}
+                      for name, (url, size, sha) in assets.items()}, files=inputs.inventory(tree))
+        payload.unlink()
+        inputs.write_payload(tree, record['files'], payload, profile.PAYLOAD_LIMIT)
+        record['payload'] = info(payload.read_bytes())
+        manifest.write_bytes(inputs.canonical(record))
+        result = inputs.extract(payload, manifest, inputs.digest(manifest), self.root / 'paired')
+        self.assertEqual(result['files'], len(record['files']))
+        changed_first = copy.deepcopy(tooling)
+        changed_first['toolset'].update(version=profile.VERSION, tag=profile.TAG)
+        with self.assertRaisesRegex(ValueError, 'outside the reviewed'):
+            inputs.check_reviewed_release(changed_first)
+        bad = copy.deepcopy(record)
+        helper = next(row for row in bad['files'] if row['path'] == 'evidence/' + profile.COMPANION + '.sigstore')
+        helper.update(info(cli_bundle))
+        with self.assertRaisesRegex(ValueError, 'toolset payload inventory'):
+            inputs.validate_manifest(bad)
+        bad = copy.deepcopy(record)
+        for name in ('dev-pair/source-extra-1', 'dev-pair/source-extra-2'):
+            bad['files'].append({'path': name, 'bytes': inputs.SOURCE_LIMIT // 2, 'sha256': 'b' * 64})
+        bad['files'].sort(key=lambda row: row['path'])
+        with self.assertRaisesRegex(ValueError, 'source checkout exceeds source limit'):
+            inputs.validate_manifest(bad)
+        bad = copy.deepcopy(record)
+        bad['version'] = 3
+        with self.assertRaisesRegex(ValueError, 'version and tooling profile differ'):
+            inputs.validate_manifest(bad)
 
     @contextlib.contextmanager
     def replace_after_open(self, target, replacement):

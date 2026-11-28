@@ -212,6 +212,7 @@ def run(binary, report):
         for source, dest in [(runner.binary, runtime.CODEX), (Path(__file__).resolve(), '/opt/role-fixture.py'),
                              (Path(state.__file__), '/opt/codex_state.py'), (Path(tools.__file__), '/opt/codex_tools.py'),
                              (Path(state.__file__).with_name('public_inputs.py'), '/opt/public_inputs.py'),
+                             (Path(state.__file__).with_name('codex_toolset.py'), '/opt/codex_toolset.py'),
                              (Path(state.__file__).with_name('fedora_oci.py'), '/opt/fedora_oci.py'),
                              (Path(runtime.__file__), '/opt/gptbox_runtime.py')]:
             argv += ['--ro-bind', str(source), str(dest)]

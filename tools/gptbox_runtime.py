@@ -26,6 +26,9 @@ import uuid
 
 BASE = Path('/usr/lib/dev-pair/gptbox')
 CODEX = Path('/opt/dev-pair/bin/codex')
+CODEX_COMPANION = CODEX.with_name('codex-code-mode-host')
+CODEX_CATALOG = Path('/opt/dev-pair/share/standard-model-catalog.json')
+CODEX_PROFILE = 'codex-standard-code-mode-v1'
 WORK = Path('/work/job')
 BUILD = '/build/job'
 STATE = Path('/state')
@@ -78,8 +81,35 @@ def digest(path):
 def inputs():
     return json.loads((BASE / 'inputs.json').read_text())
 
+
+def verify_toolset(expected):
+    spec = expected['toolset']
+    require(spec['profile'] == CODEX_PROFILE and (spec['model'], spec['effort']) == ('gpt-6.2-sol', 'high'),
+            'sealed Codex tooling profile is unsupported')
+    # Stock install-context prefers packaged resources over the adjacent binary.
+    # Keep only the fixed standalone layout and protect its ancestors.
+    install = CODEX.parent.parent
+    require(not any(os.path.lexists(install / name) for name in ('codex-package.json', 'codex-resources')),
+            'unexpected packaged Codex resource path')
+    files = ((CODEX, spec['binary'], 0o555), (CODEX_COMPANION, spec['companion'], 0o555),
+             (CODEX_CATALOG, spec['catalog']['derived'], 0o444))
+    require(set(expected['files']) == {str(file) for file, _, _ in files} | {'/usr/bin/distrobox-init', str(BASE / 'runtime.py')},
+            'unexpected sealed Codex file layout')
+    for file, identity, mode in files:
+        for parent in file.parents:
+            node = parent.lstat()
+            require(stat.S_ISDIR(node.st_mode) and node.st_uid == 0 and not node.st_mode & 0o022,
+                    'Codex toolset ancestry is writable or redirected')
+        node = file.lstat()
+        require(stat.S_ISREG(node.st_mode) and node.st_uid == 0 and node.st_nlink == 1
+                and stat.S_IMODE(node.st_mode) == mode and node.st_size == identity['bytes']
+                and expected['files'][str(file)] == identity['sha256'], 'sealed Codex toolset identity differs')
+
+
 def verify_files():
     expected = inputs()
+    if 'toolset' in expected:
+        verify_toolset(expected)
     for path, wanted in expected['files'].items():
         file = Path(path)
         if file.is_symlink() or not file.is_file() or digest(file) != wanted:
@@ -513,6 +543,7 @@ def turn():
     image = verify_files()
     verify_turn_environment()
     selection, prompt, key = turn_request(image.get('role'))
+    tooling = codex_tooling_args(selection, image)
     os.umask(0o077)
     for path in (CODEX_HOME, STATE / 'sqlite', STATE / 'logs', STATE / 'turns'):
         private_directory(path)
@@ -523,6 +554,7 @@ def turn():
     argv = ['/usr/bin/prlimit', f'--fsize={TURN_BYTES}:{TURN_BYTES}', '--core=0:0', '--',
             str(CODEX), '--strict-config', '-c', 'openai_base_url=' + json.dumps(selection['endpoint']),
             '-c', 'model_reasoning_effort=' + json.dumps(selection['effort']),
+            *tooling,
             'exec', '--skip-git-repo-check', '--json', '--model', selection['model'], '-C', str(WORK), '-']
     with (destination / 'events.jsonl').open('xb') as output, (destination / 'stderr.txt').open('xb') as error:
         failure, cleanup = run_turn(argv, prompt, output, error, {**ENV, 'CODEX_API_KEY': key})
@@ -812,10 +844,23 @@ class LocalResponses(BaseHTTPRequestHandler):
                     self.send_error(503)
 
 
-def job_codex_argv(selection, port):
+def codex_tooling_args(selection, image):
+    spec = image.get('toolset')
+    if spec is None:
+        return ()
+    require(spec['profile'] == CODEX_PROFILE and (selection['model'], selection['effort']) == (spec['model'], spec['effort']),
+            'requested model or effort differs from the sealed Codex toolset')
+    # This immutable image profile applies to both new and saved turns. The
+    # already-authorized job seed and its digests remain valid through renewal.
+    return ('-c', 'model_catalog_json=' + json.dumps(str(CODEX_CATALOG)),
+            '-c', 'agents.enabled=false', '-c', 'features.multi_agent_v2=false')
+
+
+def job_codex_argv(selection, port, tooling=()):
     argv = ['/usr/bin/prlimit', f'--fsize={4 * TURN_BYTES}:{4 * TURN_BYTES}', '--core=0:0', '--',
             str(CODEX), '--strict-config', '-c', 'openai_base_url=' + json.dumps(f'http://127.0.0.1:{port}/v1'),
             '-c', 'model_reasoning_effort=' + json.dumps(selection['effort']),
+            *tooling,
             'exec', '--skip-git-repo-check', '--json', '--model', selection['model'], '-C', str(WORK)]
     if selection['action'] == 'resume':
         argv += ['resume', selection['session_uuid']]
@@ -866,6 +911,7 @@ def job_turn(job, operation, request_sha):
     image = verify_files()
     verify_job_environment()
     selection, prompt = job_turn_inputs(image.get('role'), job, operation, request_sha)
+    tooling = codex_tooling_args(selection, image)
     os.umask(0o077)
     bindings = STATE / 'session-bindings'
     for path in (CODEX_HOME, STATE / 'sqlite', STATE / 'logs', STATE / 'turns', bindings):
@@ -895,7 +941,7 @@ def job_turn(job, operation, request_sha):
         listener = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .05}, daemon=True)
         listener.start()
         try:
-            argv = job_codex_argv(selection, server.server_port)
+            argv = job_codex_argv(selection, server.server_port, tooling)
             with (destination / 'events.jsonl').open('xb') as output, (destination / 'stderr.txt').open('xb') as error:
                 failure, cleanup = run_turn(argv, prompt, output, error, {**ENV, 'CODEX_API_KEY': LOCAL_BEARER},
                                             seconds=selection['turn_seconds'])

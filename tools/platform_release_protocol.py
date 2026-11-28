@@ -210,7 +210,13 @@ def portable_index(value, source, run):
     for role in roles:
         names = 'source_sha context_sha256 oci_config_sha256 oci_manifest_sha256 archive_sha256 archive_bytes'
         agent = role != 'devbox'
-        item = fields(components[COMPONENT[role]], names + (' codex_version codex_source_sha codex_sha256' if agent else ''))
+        row = components[COMPONENT[role]]
+        if agent:
+            names += ' codex_version codex_source_sha codex_sha256'
+            if type(row) is dict and 'codex_toolset_sha256' in row:
+                names += ' codex_toolset_sha256'
+                hex_id(row['codex_toolset_sha256'])
+        item = fields(row, names)
         require(item['source_sha'] == source and type(item['archive_bytes']) is int and
                 0 < item['archive_bytes'] <= ARCHIVE_LIMIT, 'portable image source or archive bound differs')
         for key in ('context_sha256', 'oci_config_sha256', 'oci_manifest_sha256', 'archive_sha256'):
@@ -221,7 +227,8 @@ def portable_index(value, source, run):
             hex_id(item['codex_source_sha'], 40)
             hex_id(item['codex_sha256'])
     maintenance, development = (components[COMPONENT[role]] for role in ROLES[:2])
-    require(all(maintenance[key] == development[key] for key in ('codex_version', 'codex_source_sha', 'codex_sha256')),
+    require(all(maintenance.get(key) == development.get(key) for key in
+                ('codex_version', 'codex_source_sha', 'codex_sha256', 'codex_toolset_sha256')),
             'portable agent pair uses different verified tooling inputs')
     for name, row in transfers.items():
         fields(row, 'name files')

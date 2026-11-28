@@ -24,8 +24,8 @@ TOKYO = timezone(timedelta(hours=9))
 OBSERVATION_SECONDS = 300
 NIGHT_LENGTH = timedelta(hours=5, minutes=15, seconds=30)
 NIGHT_TERMINAL = {'publisher-failed', 'missed-publication', 'missed-observation', 'publication-expired',
-                  'observation-unavailable', 'queued', 'no-new-image', 'rejected'}
-TOOL_FIELDS = ('codex_version', 'codex_source_sha', 'codex_sha256')
+                  'observation-unavailable', 'queued', 'no-new-image', 'rejected', 'proposal-only'}
+TOOL_FIELDS = ('codex_version', 'codex_source_sha', 'codex_sha256', 'codex_toolset_sha256')
 BINDING_FIELDS = {'schema', 'release_sha256', 'platform_sha256', 'base_platform_sha256',
                   'site_config_sha256', 'plan_sha256', 'intake_sha256'}
 
@@ -37,6 +37,7 @@ class BridgeError(ValueError):
 class Publication(NamedTuple):
     status: str
     run: int | None
+    source: str | None = None
 
 
 class Candidate(NamedTuple):
@@ -160,13 +161,47 @@ def eligible(candidate, binding, previous):
     before, after = (stable_version(row['codex_version']) for row in (old, new))
     require(after >= before, 'agent publisher attempts to roll back the stable tooling version')
     if before == after:
-        require(all(old[key] == new[key] for key in TOOL_FIELDS),
+        require(all(old.get(key) == new.get(key) for key in TOOL_FIELDS),
                 'the upstream signing source or executable changed at the same stable version')
+    if 'codex_toolset_sha256' in old:
+        require('codex_toolset_sha256' in new, 'publisher drops the selected signed tooling profile')
     images = ('maintenance-agent', 'development-agent')
     changes = [index['components'][role]['oci_manifest_sha256'] != previous['components'][role]['oci_manifest_sha256']
                for role in images]
     require(after == before or all(changes), 'new stable tooling must change both exact agent images')
     return any(changes)
+
+
+def reviewed_proposal(intake, inventory, source, run, end):
+    require(type(inventory.get('total_count')) is int, 'invalid proposal artifact inventory count')
+    if inventory.get('total_count') != 1:
+        return False
+    rows = inventory.get('artifacts')
+    require(type(rows) is list and len(rows) == 1 and type(rows[0]) is dict, 'invalid proposal artifact inventory')
+    row = rows[0]
+    maximum = intake.release.public_inputs.TOOLING_CACHE_LIMIT + intake.ZIP_OVERHEAD
+    require(row.get('name') == f'agent-tooling-{source}' and type(row.get('id')) is int and row['id'] > 0
+            and type(row.get('expired')) is bool and type(row.get('digest')) is str
+            and re.fullmatch(r'sha256:[0-9a-f]{64}', row['digest']) and type(row.get('size_in_bytes')) is int
+            and 0 < row['size_in_bytes'] <= maximum, 'invalid scoped proposal cache')
+    jobs = intake.read_api(f'actions/runs/{run}/attempts/1/jobs?per_page=8', end)
+    records = jobs.get('jobs')
+    require(type(records) is list and type(jobs.get('total_count')) is int
+            and jobs['total_count'] == len(records) and 3 <= len(records) <= 4,
+            'invalid proposal job inventory')
+    observed = {}
+    for item in records:
+        require(type(item) is dict and type(item.get('name')) is str and item['name'] not in observed
+                and type(item.get('run_id')) is int and item['run_id'] == run and item.get('head_sha') == source
+                and ('run_attempt' not in item or type(item['run_attempt']) is int and item['run_attempt'] == 1)
+                and item.get('status') == 'completed',
+                'proposal job differs from the verified first publisher run')
+        observed[item['name']] = item.get('conclusion')
+    shared = {'resolve': 'success', 'publish': 'skipped'}
+    require(observed in ({**shared, 'agent': 'skipped'},
+                         {**shared, 'agent (maintenance)': 'skipped', 'agent (development)': 'skipped'}),
+            'proposal did not intentionally skip role build and publication')
+    return True
 
 
 class Site:
@@ -254,13 +289,20 @@ class Site:
         source, runs = self.publisher(window, end)
         if not runs:
             return Publication('awaiting-publication', None)
-        _, run, status, conclusion = runs[0]
+        created, run, status, conclusion = runs[0]
         if status != 'completed':
             return Publication('publisher-running', run)
         if conclusion != 'success':
             return Publication('publisher-failed', run)
-        f.checked_run(f.read_api(f'actions/runs/{run}', end), source, run, True)
-        artifacts = f.artifacts(f.read_api(f'actions/runs/{run}/artifacts?per_page=100', end), source, True)
+        details = f.read_api(f'actions/runs/{run}', end)
+        require(publisher_run_in_scope(details, source, window[2])
+                and publisher_run(details) == (created, run, status, conclusion) and details['run_attempt'] == 1,
+                'protected publisher listing and details differ')
+        f.checked_run(details, source, run, True)
+        inventory = f.read_api(f'actions/runs/{run}/artifacts?per_page=100', end)
+        if reviewed_proposal(f, inventory, source, run, end):
+            return Publication('proposal-only', run, source)
+        artifacts = f.artifacts(inventory, source, True)
         with self.discovery_directory() as stage:
             name = f.release.artifact_name('subjects', source)
             f.fetch_artifact(artifacts, name, stage, {'platform.json': (None, p.CONTROL_LIMIT)}, end)
@@ -288,6 +330,8 @@ class Site:
                         'retained_codex_version': index['components']['maintenance-agent']['codex_version']}
             if 'platform_sha256' in result:
                 observed['candidate_platform_sha256'] = result['platform_sha256']
+            if result['status'] == 'proposal-only':
+                observed['proposal_source_sha'] = result['proposal_source_sha']
             if prior != observed:
                 self.renewal.replace_json(self.nightly_status, observed)
             return result
@@ -440,7 +484,10 @@ class Site:
             if candidate is None:
                 return {'status': 'awaiting-publication'}
             if isinstance(candidate, Publication):
-                return {'status': candidate.status} if candidate.run is None else {'status': candidate.status, 'run': candidate.run}
+                result = {'status': candidate.status} if candidate.run is None else {'status': candidate.status, 'run': candidate.run}
+                if candidate.status == 'proposal-only':
+                    result['proposal_source_sha'] = candidate.source
+                return result
             if not eligible(candidate, binding, previous):
                 return {'status': 'no-new-image', 'run': candidate.run}
             offer = {'schema': 2, 'scope': 'agent', 'operation': f'agent-ci-{candidate.run}-{candidate.digest[:24]}',

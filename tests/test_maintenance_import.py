@@ -10,7 +10,7 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from test_gptbox import Engine, EXPECTED, SOURCE, SEALED, RUNTIME, g
 import bootstrap as b
@@ -212,16 +212,13 @@ class MaintenanceImportTests(unittest.TestCase):
                         'publisher_run': publisher_run, 'kind': index['kind'], 'platform_sha256': self.platform}).decode())
         self.app.atomic(self.release + '/maintenance/part.json', raw.decode())
 
-        def fields(value, allowed):
-            self.assertEqual(set(value), set(allowed.split()))
         # The release publisher validates the complete signed manifest in its
         # own suite. This fixture keeps exact on-disk P input and boundary checks.
-        protocol = SimpleNamespace(canonical=canonical, portable_index=Mock(), fields=fields,
-                                   image_record=lambda value: value)
-        publisher = SimpleNamespace(publication_evidence=Mock())
-        scope = patch.dict(sys.modules, {'platform_release_protocol': protocol, 'platform_release': publisher})
-        scope.start()
-        self.addCleanup(scope.stop)
+        import platform_release as publisher
+        import platform_release_protocol as protocol
+
+        self.enterContext(patch.object(protocol, 'portable_index'))
+        self.enterContext(patch.object(publisher, 'publication_evidence'))
         self.protocol, self.publisher = protocol, publisher
 
     def prepare_cli(self, *access):
