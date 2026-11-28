@@ -123,16 +123,16 @@ class Fixture(g.Gptbox):
         return f'{os.major(dev)}:{os.minor(dev)}'
 
     def preparation(self):
-        return SimpleNamespace(run=self.run, _host_prerequisites=self.host_prerequisites, _host_desired=self.desired)
+        preparation = SimpleNamespace(run=self.run, _host_prerequisites=self.host_prerequisites, attended_access=False)
+        preparation._host_desired = lambda name, sources, context: self.desired(
+            name, sources, context, attended=preparation.attended_access)
+        return preparation
 
-    def desired(self, name='core', sources=None, context=EXPECTED):
-        value = {'schema': 1, 'gptbox_context_sha256': context, 'operator': name,
-                 'standards_sha': g.candidate.STANDARDS, 'source_baseline': g.SOURCE_BASELINE,
-                 'keys_source': g.KEYS_URL, 'bootstrap_sources': ['192.0.2.1/32'] if sources is None else sources,
-                 'bootstrap_sha256': g.sha(Path(g.__file__).with_name('bootstrap.py').read_bytes())}
-        if sources == []:
-            value['bootstrap_transport'] = 'verified-provider-console'
-        return g.image_inputs_bytes(value).decode()
+    def desired(self, name='core', sources=None, context=EXPECTED, *, attended=False):
+        bootstrap = b.Bootstrap(self.root, self.run)
+        bootstrap.attended_access = attended
+        value = bootstrap._host_desired(name, ['192.0.2.1/32'] if sources is None else sources, context)
+        return g.image_inputs_bytes(json.loads(value)).decode()
 
     def host_prerequisites(self, name, keys, sources, context, expected, *, password, source_check, **extra):
         self.calls.append(('host-prerequisites', name, keys, sources, extra))
@@ -140,7 +140,7 @@ class Fixture(g.Gptbox):
         return self.host_ready(sources)
 
     def host_ready(self, sources):
-        desired = self.desired(sources=sources).encode()
+        desired = self.desired(sources=sources, attended=self.attended_access).encode()
         self.atomic(g.STATE + '/desired.json', desired.decode())
         self.atomic(g.STATE + '/packages.txt', PACKAGE_LIST.decode())
         value = {'schema': 1, 'kind': 'host-prerequisites', 'source_sha': SOURCE, 'context_sha256': EXPECTED,
@@ -154,6 +154,7 @@ class Fixture(g.Gptbox):
 
     def validate_bootstrap_access(self, sources, console_receipt=None):
         self.calls.append(('access', sources, console_receipt))
+        self.attended_access = console_receipt == b.ATTENDED_RECEIPT
         return [] if console_receipt else g.validate_sources(sources)
 
     def observed_ssh_peer(self):
@@ -249,6 +250,14 @@ class MaintenanceImportTests(unittest.TestCase):
                   'graphroot': g.MAINTENANCE_STORE, 'runroot': self.app.store['store']['runRoot'], **changes}
         self.app.atomic(path, canonical(record).decode(), expected=self.app.text(path) or None)
 
+    def restore_host_readiness(self, desired, ready):
+        desired_bytes = g.image_inputs_bytes(desired)
+        ready_bytes = g.image_inputs_bytes({**ready, 'desired_sha256': g.sha(desired_bytes)})
+        for name, data in (('desired.json', desired_bytes), ('prepared', desired_bytes), ('host-ready.json', ready_bytes)):
+            path = g.STATE + '/' + name
+            self.app.atomic(path, data.decode(), expected=self.app.text(path))
+        return ready_bytes
+
     def test_normal_host_preparation_reuses_gateway_without_building(self):
         status, preview = self.prepare_cli('--bootstrap-source', '192.0.2.1/32')
         self.assertEqual(status, 0)
@@ -264,6 +273,7 @@ class MaintenanceImportTests(unittest.TestCase):
         self.assertFalse(self.app.path(g.STATE + '/gptbox-image.json').exists())
         self.assertFalse(self.app.path(self.app.target + '/result.json').exists())
         self.assertEqual(self.app.path(g.STATE + '/prepared').read_bytes(), self.app.path(g.STATE + '/desired.json').read_bytes())
+        self.assertEqual(self.app.calls.count('exact-source'), 1)
         self.assertFalse(any('build' in args or 'load' in args for args, _ in self.app.run.calls))
 
     def test_host_preparation_replay_requires_readiness_for_exact_target(self):
@@ -275,7 +285,6 @@ class MaintenanceImportTests(unittest.TestCase):
         intent = json.loads(intent_path.read_bytes())
         desired_path = g.STATE + '/desired.json'
         ready_path = g.STATE + '/host-ready.json'
-        prepared_path = g.STATE + '/prepared'
         _, desired = self.app.read_config_record(desired_path)
         _, ready = self.app.read_config_record(ready_path)
         arguments = ('--bootstrap-source', '192.0.2.1/32', '--apply')
@@ -296,11 +305,7 @@ class MaintenanceImportTests(unittest.TestCase):
             )
             for version, saved_desired, saved_ready in snapshots:
                 with self.subTest(completed_intent=completed_intent, version=version):
-                    desired_bytes = g.image_inputs_bytes(saved_desired)
-                    ready_bytes = g.image_inputs_bytes({**saved_ready, 'desired_sha256': g.sha(desired_bytes)})
-                    for path, data in ((desired_path, desired_bytes), (prepared_path, desired_bytes),
-                                       (ready_path, ready_bytes)):
-                        self.app.atomic(path, data.decode(), expected=self.app.text(path))
+                    ready_bytes = self.restore_host_readiness(saved_desired, saved_ready)
                     with (patch.object(self.app, 'atomic') as write, patch.object(self.app, 'setup_executor') as setup,
                           patch.object(self.app, 'host_prerequisites') as prepare, redirect_stderr(io.StringIO()) as error):
                         observed = self.prepare_cli(*arguments)
@@ -316,6 +321,125 @@ class MaintenanceImportTests(unittest.TestCase):
                                          'Maintenance installation blocked; inspect protected evidence locally\n')
                     self.assertEqual(intent_path.exists(), completed_intent)
                     self.assertEqual(self.app.path(ready_path).read_bytes(), ready_bytes)
+
+    def check_replay_bootstrap_access(self, arguments, competing_access):
+        arguments = (*arguments, '--apply')
+        self.assertEqual(self.prepare_cli(*arguments)[0], 0)
+        git = self.app.path('/usr/bin/git')
+        git.parent.mkdir(parents=True)
+        git.touch()
+        intent = self.app.path(g.MAINTENANCE_HOST_INTENT)
+        target = json.loads(intent.read_bytes())['target']
+        _, desired = self.app.read_config_record(g.STATE + '/desired.json')
+        _, ready = self.app.read_config_record(g.STATE + '/host-ready.json')
+        for completed_intent in (True, False):
+            if not completed_intent:
+                intent.unlink()
+            for matching in (True, False):
+                with self.subTest(completed_intent=completed_intent, matching=matching):
+                    restored = desired if matching else {**desired, **competing_access}
+                    ready_bytes = self.restore_host_readiness(restored, ready)
+                    previous_checks = self.app.calls.count('exact-source')
+                    with (patch.object(self.app, 'atomic') as write, patch.object(self.app, 'setup_executor') as setup,
+                          patch.object(self.app, 'host_prerequisites') as converge, redirect_stderr(io.StringIO()) as error):
+                        observed = self.prepare_cli(*arguments)
+                    for operation in (write, setup, converge):
+                        operation.assert_not_called()
+                    self.assertEqual(self.app.calls.count('exact-source'), previous_checks + 1)
+                    if matching:
+                        self.assertEqual(observed, (0, {**target, 'kind': 'maintenance-host-prerequisites',
+                                                       'reused': True, 'job_admission': False}))
+                        self.assertEqual(error.getvalue(), '')
+                    else:
+                        self.assertEqual(observed, (2, None))
+                        self.assertEqual(error.getvalue(),
+                                         'Maintenance installation blocked; inspect protected evidence locally\n')
+                    self.assertEqual(intent.exists(), completed_intent)
+                    self.assertEqual(self.app.path(g.STATE + '/host-ready.json').read_bytes(), ready_bytes)
+
+    def test_replay_preserves_scoped_ssh_bootstrap_sources(self):
+        self.check_replay_bootstrap_access(('--bootstrap-source', '192.0.2.1/32'),
+                                          {'bootstrap_sources': ['198.51.100.17/32']})
+
+    def test_replay_preserves_provider_ssh_bootstrap_sources(self):
+        with patch.object(self.app, 'observed_ssh_peer', return_value={'remote': '192.0.2.1'}):
+            self.check_replay_bootstrap_access(('--bootstrap-source', '192.0.2.1/32', '--provider-ssh'),
+                                              {'bootstrap_sources': ['198.51.100.17/32']})
+
+    def test_replay_preserves_verified_provider_console_transport(self):
+        self.check_replay_bootstrap_access(('--console-receipt', '/signed-console.json'),
+                                          {'bootstrap_transport': b.ATTENDED_ACCESS})
+
+    def test_replay_preserves_attended_local_recovery_transport(self):
+        self.check_replay_bootstrap_access(('--console-receipt', b.ATTENDED_RECEIPT),
+                                          {'bootstrap_transport': b.ACCESS_MODE})
+
+    def test_replay_binds_the_verified_receipt_to_the_checked_desired_bytes(self):
+        self.prepare()
+        git = self.app.path('/usr/bin/git')
+        git.parent.mkdir(parents=True)
+        git.touch()
+        _, desired = self.app.read_config_record(g.STATE + '/desired.json')
+        _, ready = self.app.read_config_record(g.STATE + '/host-ready.json')
+        readiness = self.app.maintenance_host_readiness
+
+        def restore_during_readback(context):
+            self.restore_host_readiness({**desired, 'bootstrap_sources': ['198.51.100.17/32']}, ready)
+            return readiness(context)
+
+        with (patch.object(self.app, 'maintenance_host_readiness', side_effect=restore_during_readback),
+              redirect_stderr(io.StringIO())):
+            observed = self.prepare_cli('--bootstrap-source', '192.0.2.1/32', '--apply')
+        self.assertEqual(observed, (2, None))
+
+    def test_replay_needs_git_and_source_checks_in_the_current_run(self):
+        self.prepare()
+        git = self.app.path('/usr/bin/git')
+        git.parent.mkdir(parents=True)
+        storage = self.app.maintenance_storage
+
+        def late_git():
+            git.touch()
+            return storage()
+
+        def remove_git():
+            git.unlink(missing_ok=True)
+            return storage()
+
+        observe = {'missing': storage, 'appeared': late_git, 'disappeared': remove_git}
+        for completed_intent in (True, False):
+            if not completed_intent:
+                self.app.path(g.MAINTENANCE_HOST_INTENT).unlink()
+            for state, observe_storage in observe.items():
+                with self.subTest(completed_intent=completed_intent, state=state):
+                    git.unlink(missing_ok=True)
+                    if state == 'disappeared':
+                        git.touch()
+                    previous_checks = self.app.calls.count('exact-source')
+                    with (patch.object(self.app, 'maintenance_storage', side_effect=observe_storage),
+                          patch.object(self.app, 'atomic') as write, redirect_stderr(io.StringIO()) as error):
+                        observed = self.prepare_cli('--bootstrap-source', '192.0.2.1/32', '--apply')
+                    write.assert_not_called()
+                    self.assertEqual(self.app.calls.count('exact-source') - previous_checks, int(state == 'disappeared'))
+                    self.assertEqual(observed, (2, None))
+                    self.assertEqual(error.getvalue(),
+                                     'Maintenance installation blocked; inspect protected evidence locally\n')
+
+    def test_historical_prepared_marker_with_missing_desired_stops_before_reconfiguration(self):
+        self.prepare()
+        self.app.path(g.MAINTENANCE_HOST_INTENT).unlink()
+        self.app.path(g.STATE + '/desired.json').unlink()
+        git = self.app.path('/usr/bin/git')
+        git.parent.mkdir(parents=True)
+        git.touch()
+        with (patch.object(self.app, 'atomic') as write,
+              patch.object(self.app, 'host_prerequisites', side_effect=g.Blocked('unrequested reconfiguration')) as converge,
+              redirect_stderr(io.StringIO()) as error):
+            observed = self.prepare_cli('--bootstrap-source', '192.0.2.1/32', '--apply')
+        write.assert_not_called()
+        converge.assert_not_called()
+        self.assertEqual(observed, (2, None))
+        self.assertEqual(error.getvalue(), 'Maintenance installation blocked; inspect protected evidence locally\n')
 
     def test_first_native_prepare_and_retry_after_rejected_old_prefix(self):
         install(self, self.app.root)
@@ -442,19 +566,13 @@ class MaintenanceImportTests(unittest.TestCase):
     def test_preflight_uses_signed_scope_before_any_oci_effect(self):
         self.prepare()
         # A newer signed release still uses the verified original host preparation.
-        desired_path = g.STATE + '/desired.json'
-        prepared_path = g.STATE + '/prepared'
-        ready_path = g.STATE + '/host-ready.json'
-        _, desired = self.app.read_config_record(desired_path)
-        _, ready = self.app.read_config_record(ready_path)
+        _, desired = self.app.read_config_record(g.STATE + '/desired.json')
+        _, ready = self.app.read_config_record(g.STATE + '/host-ready.json')
         prior_context = '7' * 64
         prior_bootstrap = '8' * 64
-        saved_desired = g.image_inputs_bytes({**desired, 'gptbox_context_sha256': prior_context,
-                                             'bootstrap_sha256': prior_bootstrap})
-        saved_ready = g.image_inputs_bytes({**ready, 'source_sha': '7' * 40, 'context_sha256': prior_context,
-                                           'bootstrap_sha256': prior_bootstrap, 'desired_sha256': g.sha(saved_desired)})
-        for path, data in ((desired_path, saved_desired), (prepared_path, saved_desired), (ready_path, saved_ready)):
-            self.app.atomic(path, data.decode(), expected=self.app.text(path))
+        self.restore_host_readiness({**desired, 'gptbox_context_sha256': prior_context, 'bootstrap_sha256': prior_bootstrap},
+                                    {**ready, 'source_sha': '7' * 40, 'context_sha256': prior_context,
+                                     'bootstrap_sha256': prior_bootstrap})
         self.setup_release()
         status, result = self.verify('preflight')
         self.assertEqual(status, 0)

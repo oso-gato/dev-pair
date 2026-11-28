@@ -1897,9 +1897,11 @@ class Gptbox(Bootstrap):
             with self.lock():
                 self.maintenance_admission_stage = None
                 self._reject_development_host_intent()
-                return self._prepare_maintenance_host_locked(target, context, upstream, password_file, retry, console_receipt)
+                return self._prepare_maintenance_host_locked(
+                    target, context, upstream, password_file, retry, console_receipt, source_verified=available)
 
-    def _prepare_maintenance_host_locked(self, target, context, upstream, password_file, retry, console_receipt):
+    def _prepare_maintenance_host_locked(self, target, context, upstream, password_file, retry, console_receipt, *,
+                                         source_verified):
         revision, expected = target['source_sha'], target['context_sha256']
         self.target = ROOT + '/' + expected
         raw = None
@@ -1919,24 +1921,23 @@ class Gptbox(Bootstrap):
                            or not re.fullmatch(PREPARE_NATIVE + r'-[0-9a-f]{8}-[0-9a-f]{8}', unit) for unit in units)
                     or len(set(units)) != len(units)):
                 raise Blocked('protected maintenance host preparation target or native ownership differs')
-            if prior['phase'] == 'complete':
-                if not self.path('/usr/bin/git').exists():
-                    raise Blocked('completed maintenance host lacks its verified Git prerequisite')
-                ready = self.maintenance_host_readiness(expected)
-                self._validate_host_ready(ready, revision, expected)
-                return {**target, 'kind': 'maintenance-host-prerequisites', 'reused': True, 'job_admission': False}
-            if not retry or len(phases) == 2:
+            if prior['phase'] == 'preparing' and (not retry or len(phases) == 2):
                 raise Blocked('partial maintenance host preparation requires its bounded exact-target retry')
             raw, record = data.decode(), prior
         preparation = self.preparation()
         if target.get('attended_console'):
             preparation.attended_access = True
-        if os.path.lexists(self.path(STATE + '/desired.json')):
+        reuse = record['phase'] == 'complete' or (raw is None and os.path.lexists(self.path(STATE + '/prepared')))
+        if reuse or os.path.lexists(self.path(STATE + '/desired.json')):
             desired = self.protected_bytes(self.path(STATE + '/desired.json'), 16384, 0o600)
             if desired != preparation._host_desired('core', target['bootstrap_sources'], expected).encode():
                 raise Blocked('maintenance host request conflicts with protected existing bootstrap intent')
-            if raw is None and os.path.lexists(self.path(STATE + '/prepared')):
+            if reuse:
+                if not source_verified or not self.path('/usr/bin/git').exists():
+                    raise Blocked('completed maintenance host lacks its verified Git prerequisite')
                 ready = self.maintenance_host_readiness(expected)
+                if ready['desired_sha256'] != sha(desired):
+                    raise Blocked('maintenance host desired state changed during readiness verification')
                 self._validate_host_ready(ready, revision, expected)
                 return {**target, 'kind': 'maintenance-host-prerequisites', 'reused': True, 'job_admission': False}
         for unit in record['native_units']:
