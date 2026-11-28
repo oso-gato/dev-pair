@@ -514,10 +514,11 @@ class HostCommissioning(unittest.TestCase):
         self.app.automatic('apply', SOURCE)
         self.services.workload_scope = lambda *args, **kwargs: 'a' * 64
         enabled = False
+        expiry = int(time.time()) + 600
 
         def authority(feature, selected, *, recorded=None):
             if feature == 'checklist-promotion' and enabled:
-                return {'subject': feature, 'expires_unix': int(time.time()) + 600, 'sha256': 'b' * 64}
+                return {'subject': feature, 'expires_unix': expiry, 'sha256': 'b' * 64}
             raise c.Pending('not-enrolled', 'Feature held.')
 
         self.services.feature_authority = authority

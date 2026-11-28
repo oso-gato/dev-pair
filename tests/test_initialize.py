@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from textwrap import dedent
 import time
 import unittest
 from unittest.mock import patch
@@ -298,7 +299,7 @@ class InitializeTests(unittest.TestCase):
         self.assertNotIn('secret-stdin-sentinel', json.dumps(records))
         self.assertNotIn('secret-env-sentinel', json.dumps(records))
 
-    def test_separate_runners_share_earliest_phase_timer_and_child_native_limit(self):
+    def test_separate_runners_share_earliest_phase_timer(self):
         outer, inner, third = b.Commands(), b.Commands(), b.Commands()
         records = []
         third.diagnostic = records.append
@@ -320,6 +321,13 @@ class InitializeTests(unittest.TestCase):
                 with inner.phase(1, 'inner', native=False):
                     time.sleep(.005)
                 time.sleep(.1)
+        with self.assertRaises(b.Blocked):
+            with outer.phase(.05, 'outer', native=False):
+                with inner.phase(1, 'inner', native=False):
+                    third(sys.executable, '-c', 'import time;time.sleep(.3)', timeout=2)
+
+    def test_native_child_inherits_earliest_phase_ceiling(self):
+        outer, inner, third = b.Commands(), b.Commands(), b.Commands()
         original = b.subprocess.Popen
         ceilings = []
         def spawned(args, **kwargs):
@@ -329,18 +337,19 @@ class InitializeTests(unittest.TestCase):
                                        if v.startswith('--property=RuntimeMaxSec='))))
             return launch_payload(original, args, kwargs, args[(args.index(sys.executable) if sys.executable in args else args.index('/usr/bin/python3')):])
         with patch.object(b.subprocess, 'Popen', side_effect=spawned):
-            with outer.phase(.5, 'outer', native=False):
-                with inner.phase(1, 'inner', native=False):
-                    self.assertLess(third.limit_timeout(900), .5)
-                    third('/usr/bin/systemd-run', '--unit=' + NATIVE_UNIT, '--description=dev-pair-owned-' + NATIVE_UNIT, '--property=RuntimeMaxSec=180',
-                          sys.executable, '-c', 'print("local native-argv dispatch only")')
+            with outer.phase(5, 'outer', native=False):
+                with inner.phase(10, 'inner', native=False):
+                    self.assertGreater(third.limit_timeout(900), 0)
+                    self.assertLess(third.limit_timeout(900), 5)
+                    output = third('/usr/bin/systemd-run', '--unit=' + NATIVE_UNIT, '--description=dev-pair-owned-' + NATIVE_UNIT,
+                                   '--property=RuntimeMaxSec=180', sys.executable, '-c', 'print("local native-argv dispatch only")')
+                    self.assertEqual(output, 'local native-argv dispatch only\n')
         self.assertEqual(len(ceilings), 1)
         self.assertGreater(ceilings[0], 0)
-        self.assertLessEqual(ceilings[0], .5)
-        with self.assertRaises(b.Blocked):
-            with outer.phase(.05, 'outer', native=False):
-                with inner.phase(1, 'inner', native=False):
-                    third(sys.executable, '-c', 'import time;time.sleep(.3)', timeout=2)
+        self.assertLessEqual(ceilings[0], 5)
+        self.assertFalse(outer.phase_budget_witness['timer_fired'])
+        self.assertIsNone(third.execution_deadline())
+        self.assertFalse(list((Path(self.tmp.name) / 'native-transport/records').iterdir()))
 
     def test_expired_nested_phase_rejects_at_exit_even_with_alarm_delivery_blocked(self):
         outer, inner = b.Commands(), b.Commands()
@@ -361,21 +370,50 @@ class InitializeTests(unittest.TestCase):
 
     def test_exited_launcher_descendant_is_killed_and_native_dispatch_reconciled(self):
         original = b.subprocess.Popen
+
+        def child_state(pid):
+            try:
+                fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+            except FileNotFoundError:
+                return None
+            return fields[0], fields[19]
+
+        script = dedent('''
+            import os
+            from pathlib import Path
+            import sys
+            import time
+
+            marker = Path(sys.argv[1])
+            if os.fork():
+                os._exit(int(sys.argv[2]))
+            row = Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()
+            prepared = marker.with_suffix('.pending')
+            prepared.write_text(f'{os.getpid()} {row[19]}')
+            prepared.replace(marker.with_suffix('.ready'))
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if marker.with_suffix('.release').exists():
+                    marker.write_text('escaped')
+                    break
+                time.sleep(.01)
+        ''')
         for runner, native in ((b.Commands, False), (b.Commands, True), (g.ProbeCommands, True)):
             marker = Path(self.tmp.name) / ('escaped-after-exit-' + runner.__name__ + str(native))
+            ready = marker.with_suffix('.ready')
             processes = []
             def spawned(args, **kwargs):
                 if native:
                     if args[0] != '/usr/bin/systemd-run':
                         return manager(original, [])(args, **kwargs)
-                    process = launch_payload(original, args, kwargs, args[(args.index(sys.executable) if sys.executable in args else args.index('/usr/bin/python3')):])
+                    # Exercise manager exit with the descendant still holding
+                    # the real native FIFOs. The relay's own timeout is separate.
+                    boundary = args.index('-I')
+                    process = launch_payload(original, args[:boundary], kwargs, args[args.index('--', boundary) + 1:])
                 else:
                     process = original(args, **kwargs)
                 processes.append(process)
                 return process
-            script = ('import os,time,pathlib,sys; pid=os.fork(); '
-                      'os._exit(0) if pid else None; time.sleep(.35); '
-                      'pathlib.Path(sys.argv[1]).write_text("escaped")')
             run = runner()
             if isinstance(run, g.ProbeCommands):
                 run.diagnostic = lambda buffers, status: None
@@ -385,15 +423,22 @@ class InitializeTests(unittest.TestCase):
                 with patch.object(b.subprocess, 'Popen', side_effect=spawned), \
                         patch.object(run, 'reconcile_native') as reconcile:
                     with self.assertRaisesRegex(b.Blocked, 'deadline|timed out'):
-                        run(*prefix, sys.executable, '-c', script, str(marker), timeout=.2 if native else .1)
+                        run(*prefix, sys.executable, '-c', script, str(marker), str(250 if native else 0), timeout=2)
+                    self.assertEqual(len(processes), 1, 'fixture timed out before its launcher started')
+                    self.assertTrue(ready.is_file(), 'launcher exited before the blocked descendant acknowledged readiness')
                     self.assertEqual(processes[0].poll(), 250 if native else 0)
                     reconcile.assert_called_once()
                     if native:
                         self.assertIn('--unit=' + NATIVE_UNIT, reconcile.call_args.args[0])
                         ceiling = float(next(v.rsplit('=', 1)[1].removesuffix('s') for v in reconcile.call_args.args[0] if v.startswith('--property=RuntimeMaxSec=')))
                         self.assertGreater(ceiling, 0)
-                        self.assertLessEqual(ceiling, .2)
-                time.sleep(.4)
+                        self.assertLessEqual(ceiling, 2)
+                pid, started = ready.read_text().split()
+                reap_end = time.monotonic() + 1
+                while (observed := child_state(pid)) is not None and observed[1] == started and observed[0] not in ('Z', 'X'):
+                    self.assertLess(time.monotonic(), reap_end, 'owned descendant survived controller return')
+                    time.sleep(.01)
+                marker.with_suffix('.release').touch()
                 self.assertFalse(marker.exists())
             finally:
                 for process in processes:
@@ -401,6 +446,16 @@ class InitializeTests(unittest.TestCase):
                         os.killpg(process.pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+                if ready.is_file():
+                    pid, started = ready.read_text().split()
+                    with contextlib.suppress(ProcessLookupError):
+                        descriptor = os.pidfd_open(int(pid))
+                        try:
+                            observed = child_state(pid)
+                            if observed is not None and observed[1] == started and observed[0] != 'Z':
+                                signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                        finally:
+                            os.close(descriptor)
 
     def test_failed_probe_launcher_with_closed_pipes_cleans_and_retains_exit_status(self):
         original = b.subprocess.Popen
