@@ -86,19 +86,23 @@ def commit_for_tag(opener, tag, end):
     raise Blocked('official tooling tag exceeds its object resolution bound')
 
 
-def selected_asset(row, tag, part):
-    name = ASSETS[part]
+def selected_asset(row, tag, part, *, paired=False):
+    name = public.codex_toolset.ASSETS[part][0] if paired else ASSETS[part]
     base = 'https://github.com/openai/codex/releases/download/' + tag
     matches = [item for item in row['assets'] if item.get('name') == name]
     require(len(matches) == 1, 'exact signed tooling asset is absent or ambiguous')
     selected = matches[0]
-    maximum = BUNDLE_LIMIT if part == 'bundle' else public.PAYLOAD_LIMIT - fedora_oci.ARCHIVE_BYTES - 2 * public.MIB
+    archive_limit = public.codex_toolset.PAYLOAD_LIMIT if paired else public.PAYLOAD_LIMIT - fedora_oci.ARCHIVE_BYTES - 2 * public.MIB
+    maximum = BUNDLE_LIMIT if part.endswith('bundle') else archive_limit
     require(selected.get('state') == 'uploaded' and selected.get('browser_download_url') == f'{base}/{name}' and
             type(selected.get('size')) is int and 0 < selected['size'] <= maximum,
             'official tooling asset identity or role-bundle capacity is unsupported')
     digest = selected.get('digest')
     if digest is not None:
         require(type(digest) is str and re.fullmatch('sha256:[0-9a-f]{64}', digest), 'official asset digest has invalid format')
+    if paired and tag == public.codex_toolset.TAG:
+        _, _, size, pin = public.codex_toolset.ASSETS[part]
+        require(selected['size'] == size and digest == 'sha256:' + pin, 'reviewed equivalent toolset assets differ')
     return selected['browser_download_url'], selected['size'], digest.removeprefix('sha256:') if digest else None
 
 
@@ -128,17 +132,21 @@ def acquire(opener, destination, identity, end, cache=None):
     return {'sha256': sha, 'bytes': size, 'reused': False}
 
 
-def extract_binary(archive, binary, end):
+def extract_binary(archive, binary, end, *, member='codex-x86_64-unknown-linux-musl', maximum=None, elf=False):
+    if maximum is None:
+        maximum = public.EXPANSION_LIMIT - fedora_oci.ARCHIVE_BYTES - 4 * public.MIB
     with tarfile.open(archive, 'r|gz') as source:
         item = source.next()
         require(item is not None and item.type == tarfile.REGTYPE and not item.pax_headers and not item.issparse() and
-                item.name == 'codex-x86_64-unknown-linux-musl' and
-                0 < item.size <= public.EXPANSION_LIMIT - fedora_oci.ARCHIVE_BYTES - 4 * public.MIB,
+                item.name == member and 0 < item.size <= maximum,
                 'official tooling binary has an unsupported archive member or expansion size')
         from platform_release_protocol import stream_exact
         with source.extractfile(item) as data, binary.open('xb') as output:
             identity = stream_exact(data, item.size, end, output)
         require(source.next() is None, 'official tooling archive has extra members')
+    if elf:
+        with binary.open('rb') as stream:
+            public.codex_toolset.check_elf(stream.read(20))
     return identity, item.size
 
 
@@ -163,6 +171,53 @@ def matches_pins(value):
                 for name, item in wanted.items()))
 
 
+def resolve_paired(opener, row, tag, version, source, work, stage, approved_source, end, cache):
+    profile = public.codex_toolset
+    require(tuple(map(int, version.split('.'))) > tuple(map(int, release.CODEX_VERSION.split('.'))),
+            'official paired release is not newer than the shipped baseline')
+    selected = {part: selected_asset(row, tag, part, paired=True) for part in profile.ASSETS}
+    archive_total = sum(value[1] for value in selected.values())
+    retained = 0 if cache is None else public.workspace_bytes(cache)
+    predicted = retained + archive_total + public.ARTIFACTS['cosign'][1] + profile.EXPANSION_LIMIT
+    require(archive_total <= profile.PAYLOAD_LIMIT and archive_total + public.ARTIFACTS['cosign'][1] <= TOOLING_CACHE_BUDGET
+            and predicted <= public.WORK_LIMIT,
+            'paired tooling resolver exceeds its existing work or cache budget')
+    assets = {part: acquire(opener, work / part, asset, end, cache) for part, asset in selected.items()}
+    verifier = work / 'cosign'
+    acquire(opener, verifier, public.ARTIFACTS['cosign'], end, cache)
+    verifier.chmod(0o500)
+    evidence, binaries = {}, {}
+    remaining = profile.EXPANSION_LIMIT - fedora_oci.ARCHIVE_BYTES - profile.CATALOG_LIMIT - 4 * public.MIB
+    for name, archive, bundle in (('codex', 'archive', 'bundle'), (profile.COMPANION, 'companion_archive', 'companion_bundle')):
+        destination = work / name
+        digest, size = extract_binary(work / archive, destination, end, member=name + '-x86_64-unknown-linux-musl',
+                                      maximum=remaining, elf=True)
+        remaining -= size
+        binaries[name] = {'sha256': digest, 'bytes': size}
+        evidence[name] = verify_signature(work, verifier, work / bundle, destination, tag, source, end)
+        if name == 'codex':
+            destination.chmod(0o500)
+            _, catalog = profile.project_catalog(profile.catalog_output(destination, binaries[name], work))
+        destination.unlink()
+    recheck, observed_tag, _ = latest(opener, end)
+    require(recheck['id'] == row['id'] and observed_tag == tag and commit_for_tag(opener, tag, end) == source
+            and all(selected_asset(recheck, tag, part, paired=True) == identity for part, identity in selected.items()),
+            'official paired release changed during verification')
+    spec = {'schema': 1, 'profile': profile.PROFILE, 'model': profile.MODEL, 'effort': profile.EFFORT,
+            'version': version, 'tag': tag, 'source_sha': source, 'release_id': row['id'],
+            'binary': binaries['codex'], 'companion': binaries[profile.COMPANION], 'catalog': catalog}
+    record = {'schema': 2, 'kind': 'dev-pair-verified-codex-toolset-proposal', 'reviewed_source_sha': approved_source,
+              'toolset': spec, 'assets': {key: {'bytes': row['bytes'], 'sha256': row['sha256']} for key, row in assets.items()},
+              'verification_sha256': evidence, 'cached_assets': sorted(key for key, row in assets.items() if row['reused'])}
+    public.check_reviewed_release(record)
+    release.write_json(stage / 'tooling.json', public.tooling_record(record, approved_source))
+    for part, (_, name, _, _) in profile.ASSETS.items():
+        (work / part).rename(stage / name)
+    verifier.rename(stage / 'cosign')
+    shutil.rmtree(work)
+    return record
+
+
 def resolve(output, approved_source, cache=None):
     release.source_checkout(release.SOURCE, hex_id(approved_source, 40))
     require(shutil.disk_usage(output.parent).free >= ci.HOST_RESERVE + public.WORK_LIMIT,
@@ -179,6 +234,10 @@ def resolve(output, approved_source, cache=None):
         (work / 'home').mkdir()
         row, tag, version = latest(opener, end)
         source = commit_for_tag(opener, tag, end)
+        companion_names = {public.codex_toolset.ASSETS[key][0] for key in ('companion_archive', 'companion_bundle')}
+        has_companion = any(asset.get('name') in companion_names for asset in row['assets'])
+        if tag == public.codex_toolset.TAG or (version != release.CODEX_VERSION and has_companion):
+            return resolve_paired(opener, row, tag, version, source, work, stage, approved_source, end, cache)
         assets = {name: acquire(opener, work / name, selected_asset(row, tag, name), end, cache) for name in ASSETS}
         verifier = work / 'cosign'
         acquire(opener, verifier, public.ARTIFACTS['cosign'], end, cache)
@@ -224,12 +283,14 @@ def main():
         require(quota >= release.AGENT_BUDGET + TOOLING_CACHE_BUDGET, 'agent artifact quota cannot cover bounded release and cache')
         metadata = {'base': base, 'artifact-bytes': quota}
     record = resolve(args.output, args.source, args.cache)
+    if args.actions:
+        require(record['schema'] == 2 or record['approved_pins_match'], 'latest stock release lacks a qualified production tooling profile')
     if filepath := os.environ.get('GITHUB_OUTPUT'):
         with Path(filepath).open('a') as stream:
             for name, value in metadata.items():
                 stream.write(f'{name}={value}\n')
             stream.write('tooling-verified=true\n')
-    print('Verified official stable Codex ' + record['version'])
+    print('Verified official stable Codex ' + (record['toolset']['version'] if record['schema'] == 2 else record['version']))
 
 
 if __name__ == '__main__':

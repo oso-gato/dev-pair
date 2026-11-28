@@ -62,7 +62,8 @@ def digest(data):
 
 
 def validate(m, fixture=False):
-    keys(m, 'kind source_sha standards_sha fedora codex role provider model effort mounts', 'manifest')
+    paired = isinstance(m, dict) and 'toolset' in m
+    keys(m, 'kind source_sha standards_sha fedora codex role provider model effort mounts' + (' toolset' if paired else ''), 'manifest')
     require(m['kind'] == ('fixture' if fixture else 'operator-verified-inputs'),
             'fixture needs --fixture; production requires operator-verified-inputs')
     token(m['source_sha'], r'[0-9a-f]{40}', 'source SHA')
@@ -78,6 +79,11 @@ def validate(m, fixture=False):
     expected = ('https://github.com/openai/codex/releases/download/rust-v' +
                 m['codex']['version'] + '/codex-x86_64-unknown-linux-musl.tar.gz')
     require(m['codex']['source'] == expected, 'unsupported official Codex source/architecture')
+    if paired:
+        profile = fedora_oci._public_inputs().codex_toolset
+        spec = profile.validate(m['toolset'])
+        require(not fixture and spec['version'] == m['codex']['version'] and spec['binary']['sha256'] == m['codex']['sha256']
+                and (m['model'], m['effort']) == (spec['model'], spec['effort']), 'signed toolset and candidate selection differ')
     if not fixture:
         require(len(set(m['fedora']['image'].split(':')[-1])) > 1,
                 'placeholder image digest denied')
@@ -118,6 +124,12 @@ def recipe(m):
         'dnf clean all')
     package_step = ('RUN /bin/sh -ec ' + shlex.quote(OCI_TIMEOUT) +
                     ' candidate-build 540s /bin/sh -ec ' + shlex.quote(package_upgrade) + '\n')
+    toolset_lines = ''
+    if 'toolset' in m:
+        profile = fedora_oci._public_inputs().codex_toolset
+        toolset_lines = (f'LABEL dev-pair.codex.toolset={profile.sha(profile.canonical(m["toolset"]))}\n'
+                         f'COPY --chmod=0555 {profile.COMPANION} /opt/dev-pair/bin/{profile.COMPANION}\n'
+                         f'COPY --chmod=0444 {profile.CATALOG} {profile.CATALOG_PATH}\n')
     return (f"FROM {m['fedora']['image']}\n"
             + ('' if m['kind'] == 'fixture' else package_step)
             +
@@ -126,6 +138,7 @@ def recipe(m):
             f"LABEL dev-pair.role={m['role']}\n"
             f"LABEL dev-pair.codex.version={m['codex']['version']}\n"
             'COPY --chmod=0555 codex /opt/dev-pair/bin/codex\n'
+            + toolset_lines +
             'ENV PATH=/opt/dev-pair/bin:/usr/bin:/bin\n'
             'WORKDIR /work/job\n'
             'ENTRYPOINT ["/opt/dev-pair/bin/codex"]\n').encode()
@@ -140,9 +153,12 @@ def check_binary(m, data, fixture):
 def check_source(m, fixture):
     if not fixture:
         repo = pathlib.Path(__file__).resolve().parents[1]
-        for name, path in (('candidate.py', pathlib.Path(__file__)),
-                           ('fedora_oci.py', pathlib.Path(fedora_oci.__file__)),
-                           ('public_inputs.py', pathlib.Path(fedora_oci._public_inputs().__file__))):
+        public = fedora_oci._public_inputs()
+        dependencies = [('candidate.py', pathlib.Path(__file__)), ('fedora_oci.py', pathlib.Path(fedora_oci.__file__)),
+                        ('public_inputs.py', pathlib.Path(public.__file__))]
+        if 'toolset' in m:
+            dependencies.append(('codex_toolset.py', pathlib.Path(public.codex_toolset.__file__)))
+        for name, path in dependencies:
             tracked = subprocess.run(
                 ['/usr/bin/git', '-C', str(repo), 'show', m['source_sha'] + ':tools/' + name],
                 check=True, capture_output=True, timeout=10,
@@ -163,11 +179,34 @@ def context_record(files, fixture):
             'runtime': 'blocked', 'reason': BLOCKER}
 
 
-def prepare(manifest, binary, output, fixture=False, fedora_inputs=None):
+def paired_files(manifest):
+    if 'toolset' not in manifest:
+        return {}
+    profile = fedora_oci._public_inputs().codex_toolset
+    spec = manifest['toolset']
+    return {'codex': spec['binary'], profile.COMPANION: spec['companion'], profile.CATALOG: spec['catalog']['derived']}
+
+
+def capture_toolset_file(path, name, spec):
+    public = fedora_oci._public_inputs()
+    data, actual = public.capture_regular(path, spec['bytes'], exact_size=spec['bytes'])
+    require(actual == spec['sha256'], 'candidate signed toolset file differs')
+    if name != public.codex_toolset.CATALOG:
+        public.codex_toolset.check_elf(data[:20])
+    return data
+
+
+def prepare(manifest, binary, output, fixture=False, fedora_inputs=None, *, toolset_inputs=None):
     m = validate(manifest, fixture)
-    data = pathlib.Path(binary).read_bytes()
+    paired = paired_files(m)
+    require(bool(paired) == (toolset_inputs is not None), 'candidate toolset inputs differ from manifest')
+    data = (capture_toolset_file(binary, 'codex', paired['codex']) if paired else pathlib.Path(binary).read_bytes())
     check_binary_and_source(m, data, fixture)
     files = {'inputs.json': canonical(m), 'codex': data, 'Containerfile': recipe(m)}
+    if paired:
+        for name, spec in paired.items():
+            if name != 'codex':
+                files[name] = capture_toolset_file(pathlib.Path(toolset_inputs) / name, name, spec)
     if not fixture:
         require(fedora_inputs is not None, 'verified Fedora input directory required')
         with fedora_oci.verified(fedora_inputs) as (plain, _):
@@ -182,6 +221,10 @@ def prepare(manifest, binary, output, fixture=False, fedora_inputs=None):
         for name, value in files.items():
             (target / name).write_bytes(value)
         (target / 'codex').chmod(0o555)
+        if paired:
+            profile = fedora_oci._public_inputs().codex_toolset
+            (target / profile.COMPANION).chmod(0o555)
+            (target / profile.CATALOG).chmod(0o444)
         (target / 'candidate.json').write_bytes(canonical(result))
     except BaseException:
         shutil.rmtree(target)
@@ -196,12 +239,21 @@ def _verify_content(context, expected_context_sha256, fixture=False):
     require(root.resolve() == root and root.is_dir(), 'context must be a nonsymlink directory')
     names = {'inputs.json', 'codex', 'Containerfile', 'candidate.json'}
     if not fixture: names.update(fedora_oci.FILES)
+    public = fedora_oci._public_inputs()
+    raw, _ = public.capture_regular(root / 'inputs.json', 65536)
+    document = json.loads(raw, object_pairs_hook=public.codex_toolset.unique)
+    paired = paired_files(validate(document, fixture)) if isinstance(document, dict) and 'toolset' in document else {}
+    names.update(paired)
     require({p.name for p in root.iterdir()} == names, 'context record: missing or extra files')
     files = {}
     for name in names:
         path = root / name
         require(stat.S_ISREG(path.lstat().st_mode), 'context: only regular files permitted')
-        if name in fedora_oci.ARTIFACTS and not fixture:
+        if name == 'inputs.json':
+            files[name] = raw
+        elif name in paired:
+            files[name] = capture_toolset_file(path, name, paired[name])
+        elif name in fedora_oci.ARTIFACTS and not fixture:
             capture_regular = fedora_oci._public_inputs().capture_regular
             _, size, expected = fedora_oci.ARTIFACTS[name]
             data, actual = capture_regular(path, size, exact_size=size)
@@ -214,7 +266,7 @@ def _verify_content(context, expected_context_sha256, fixture=False):
     require(result['context_sha256'] == expected_context_sha256,
             'context identity does not match handoff')
     require(recorded == result, 'candidate record does not match context bytes')
-    m = validate(json.loads(files['inputs.json']), fixture)
+    m = validate(document, fixture)
     require(files['inputs.json'] == canonical(m), 'noncanonical input manifest')
     require(files['Containerfile'] == recipe(m), 'recipe does not match recorded inputs')
     check_binary(m, files['codex'], fixture)
@@ -276,6 +328,7 @@ def main():
     prep = sub.add_parser('prepare')
     prep.add_argument('--binary', required=True)
     prep.add_argument('--output', required=True)
+    prep.add_argument('--toolset-inputs', type=pathlib.Path)
     prep.add_argument('--fedora-inputs')
     check = sub.add_parser('verify')
     check.add_argument('--context', required=True)
@@ -298,7 +351,8 @@ def main():
         else:
             m = json.loads(pathlib.Path(args.manifest).read_text())
             if args.command == 'prepare':
-                result = prepare(m, args.binary, args.output, args.fixture, args.fedora_inputs)
+                result = prepare(m, args.binary, args.output, args.fixture, args.fedora_inputs,
+                                 toolset_inputs=args.toolset_inputs)
             else:
                 result = plan(m, args.selector, args.model, args.effort, args.resume, args.fixture)
         sys.stdout.buffer.write(canonical(result))

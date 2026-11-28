@@ -442,7 +442,10 @@ class PlatformReleaseTests(unittest.TestCase):
                 publisher.official_version()
 
     def test_newer_signed_stable_carries_exact_public_inputs_for_both_role_builds(self):
-        raw = self.upstream_metadata().replace(b'rust-v0.169.0', b'rust-v0.170.0')
+        row = json.loads(self.upstream_metadata().replace(b'rust-v0.169.0', b'rust-v0.170.0'))
+        companion = publisher.public_inputs.codex_toolset.COMPANION
+        row['assets'] = [asset for asset in row['assets'] if not asset['name'].startswith(companion)]
+        raw = json.dumps(row).encode()
         resolver = mock.Mock()
         resolver.open.side_effect = lambda *_args, **_kwargs: self.response(raw)
         prior = self.root / 'current-selection'
@@ -481,6 +484,66 @@ class PlatformReleaseTests(unittest.TestCase):
         self.assertEqual(args[args.index('--certificate-github-workflow-sha') + 1], source)
         self.assertEqual(publisher.tooling_row(proposal), {'codex_version': version, 'codex_source_sha': source, 'codex_sha256': binary})
         self.assertEqual(prior.read_text(), 'retained exact previous release')
+
+    def test_later_paired_offer_uses_both_exact_assets_and_derives_stock_profile(self):
+        profile = publisher.public_inputs.codex_toolset
+        version, upstream = '0.173.0', 'e' * 40
+        tag = 'rust-v' + version
+        prefix = 'https://github.com/openai/codex/releases/download/' + tag
+        binaries = {}
+        parts = {}
+        elf = b'\x7fELF\x02\x01' + bytes(12) + b'\x3e\x00'
+        for binary, archive, bundle in (('codex', 'archive', 'bundle'),
+                                        (profile.COMPANION, 'companion_archive', 'companion_bundle')):
+            binaries[binary] = elf + binary.encode()
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode='w:gz') as output:
+                member = tarfile.TarInfo(binary + '-x86_64-unknown-linux-musl')
+                member.size = len(binaries[binary])
+                output.addfile(member, io.BytesIO(binaries[binary]))
+            parts[archive] = buf.getvalue()
+            parts[bundle] = (binary + ' signature').encode()
+        assets = [{'name': profile.ASSETS[part][0], 'state': 'uploaded', 'size': len(data),
+                   'browser_download_url': prefix + '/' + profile.ASSETS[part][0],
+                   'digest': 'sha256:' + profile.sha(data)} for part, data in parts.items()]
+        row = {'id': 4321, 'assets': assets}
+        catalog = profile.canonical({'models': [{'slug': profile.MODEL, 'tool_mode': 'code_mode_only',
+                                                'use_responses_lite': True, 'supported_reasoning_levels': [{'effort': profile.EFFORT}]}]})
+        observed = []
+
+        def acquire(_opener, destination, _identity, _end, _cache):
+            data = b'pinned cosign' if destination.name == 'cosign' else parts[destination.name]
+            destination.write_bytes(data)
+            return {'sha256': profile.sha(data), 'bytes': len(data), 'reused': False}
+
+        def signature(_work, _verifier, bundle, binary, exact_tag, source, _end):
+            self.assertEqual((exact_tag, source), (tag, upstream))
+            self.assertEqual(binary.read_bytes(), binaries[binary.name])
+            self.assertEqual(bundle.read_bytes(), (binary.name + ' signature').encode())
+            observed.append(binary.name)
+            return profile.sha(bundle.read_bytes())
+
+        def export(binary, identity, _work):
+            self.assertEqual(observed, ['codex'])
+            self.assertEqual(identity, {'bytes': len(binaries['codex']), 'sha256': profile.sha(binary.read_bytes())})
+            return catalog
+
+        with (
+            mock.patch.object(refresh.release, 'source_checkout'),
+            mock.patch.object(refresh, 'latest', return_value=(row, tag, version)),
+            mock.patch.object(refresh, 'commit_for_tag', return_value=upstream),
+            mock.patch.object(refresh, 'acquire', side_effect=acquire),
+            mock.patch.object(refresh, 'verify_signature', side_effect=signature),
+            mock.patch.object(profile, 'catalog_output', side_effect=export),
+        ):
+            verified = refresh.resolve(self.root / 'paired', self.source)
+            self.assertEqual(observed, ['codex', profile.COMPANION])
+            self.assertEqual(verified['toolset']['version'], version)
+            self.assertEqual(verified['toolset']['catalog'], profile.project_catalog(catalog)[1])
+            row['assets'].pop()
+            with self.assertRaisesRegex(protocol.Blocked, 'absent or ambiguous'):
+                refresh.resolve(self.root / 'missing-companion-signature', self.source)
+            self.assertFalse((self.root / 'missing-companion-signature').exists())
 
     def test_reports_identify_actual_workflow_trigger_role_limits_and_transfer_policy(self):
         for event, role, workflow in (

@@ -1128,6 +1128,11 @@ class Probe:
                         'standards_sha': record['standards_sha'], 'codex_sha256': codex_sha, 'codex_source_sha': codex_source}
         if tooling is not None:
             self.handoff.update(codex_version=version, refresh_tooling_sha256=hashlib.sha256(public.canonical(tooling)).hexdigest())
+        toolset_helper = self.repo / 'tools/codex_toolset.py'
+        self.handoff['codex_toolset_helper_sha256'] = file_hash(toolset_helper)
+        if record['version'] == 4:
+            self.handoff.update(public_input_version=4, codex_toolset_sha256=public.codex_toolset.sha(
+                public.codex_toolset.canonical(tooling['toolset'])))
         if self.scenario == 'development':
             self.handoff.update(scenario='development', run_nonce=secrets.token_hex(16))
         if self.release is not None:
@@ -1150,6 +1155,8 @@ class Probe:
         (payload / 'public_inputs.py').chmod(0o444)
         shutil.copyfile(self.repo / 'tools/fedora_oci.py', payload / 'fedora_oci.py')
         (payload / 'fedora_oci.py').chmod(0o444)
+        shutil.copyfile(toolset_helper, payload / 'codex_toolset.py')
+        (payload / 'codex_toolset.py').chmod(0o444)
         require(file_hash(payload / bundle_name) == record['payload']['sha256'] and
                 (payload / bundle_name).stat().st_size == record['payload']['bytes'], 'Payload copy identity mismatch')
         require('input_verification' in self.report, 'Original public verification receipt missing')
@@ -1167,6 +1174,7 @@ class Probe:
         self.helper(self.run_args('/usr/bin/genisoimage') + [self.image, '-quiet', '-output', '/disks/payload.iso',
                     '-volid', 'DPPAYLOAD', '-joliet', '-rock', '-uid', '0', '-gid', '0', '-graft-points',
                     *diagnostic_grafts, 'guest.py=/payload/guest.py', 'public_inputs.py=/payload/public_inputs.py', 'fedora_oci.py=/payload/fedora_oci.py',
+                    'codex_toolset.py=/payload/codex_toolset.py',
                     'manifest.json=/payload/manifest.json', bundle_name + '=/payload/' + bundle_name])
         base_info = json.loads(self.helper(self.run_args('/usr/bin/qemu-img') +
                                           [self.image, 'info', '--output=json', '/payload/base.qcow2']))

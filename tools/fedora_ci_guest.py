@@ -645,6 +645,17 @@ def validate_inputs(value):
     fields = set(INPUT_LENGTHS) | {'payload_bytes'}
     require(type(value) is dict, 'invalid public input identity fields')
     keys = set(value) - {'platform_export'}
+    if 'codex_toolset_helper_sha256' in keys:
+        require(type(value['codex_toolset_helper_sha256']) is str and
+                re.fullmatch('[0-9a-f]{64}', value['codex_toolset_helper_sha256']), 'invalid signed toolset helper identity')
+        keys.remove('codex_toolset_helper_sha256')
+    paired = 'public_input_version' in keys or 'codex_toolset_sha256' in keys
+    if paired:
+        require(type(value.get('public_input_version')) is int and value['public_input_version'] == 4
+                and type(value.get('codex_toolset_sha256')) is str and re.fullmatch('[0-9a-f]{64}', value['codex_toolset_sha256'])
+                and {'codex_toolset_helper_sha256', 'refresh_tooling_sha256', 'codex_version', 'platform_export'} <= set(value),
+                'invalid signed paired input handoff')
+        keys -= {'public_input_version', 'codex_toolset_sha256'}
     if 'refresh_tooling_sha256' in keys or 'codex_version' in keys:
         require('platform_export' in value and type(value.get('refresh_tooling_sha256')) is str and
                 re.fullmatch('[0-9a-f]{64}', value['refresh_tooling_sha256']) and type(value.get('codex_version')) is str and
@@ -663,7 +674,8 @@ def validate_inputs(value):
                 'invalid protected platform export identity')
     for key, length in INPUT_LENGTHS.items():
         require(type(value[key]) is str and re.fullmatch('[0-9a-f]{%d}' % length, value[key]), 'invalid public input identity')
-    require(type(value['payload_bytes']) is int and 0 < value['payload_bytes'] <= 192 * 1024 ** 2, 'invalid public payload size')
+    payload_limit = (224 if paired else 192) * 1024 ** 2
+    require(type(value['payload_bytes']) is int and 0 < value['payload_bytes'] <= payload_limit, 'invalid public payload size')
     return value
 
 
@@ -960,6 +972,8 @@ def admit_inputs(payload, expected, destination, timeout=GUEST_ADMISSION_SECONDS
     role = validate_inputs(expected).get('scenario', 'maintenance')
     require(digest(payload / 'public_inputs.py') == expected['helper_sha256'], 'Public extractor implementation identity mismatch')
     require(digest(payload / 'fedora_oci.py') == expected['fedora_helper_sha256'], 'Fedora input verifier implementation identity mismatch')
+    if 'codex_toolset_helper_sha256' in expected:
+        require(digest(payload / 'codex_toolset.py') == expected['codex_toolset_helper_sha256'], 'Signed toolset implementation identity mismatch')
     manifest = read_json(payload / 'manifest.json', expected_sha=expected['manifest_sha256'])
     require(manifest['kind'] == f'verified-public-{role}-inputs' and
             manifest['payload'] == {'sha256': expected['payload_sha256'], 'bytes': expected['payload_bytes']} and
@@ -967,9 +981,17 @@ def admit_inputs(payload, expected, destination, timeout=GUEST_ADMISSION_SECONDS
             manifest['distrobox_sha'] == expected['distrobox_sha'] and manifest['standards_sha'] == expected['standards_sha'],
             'Authenticated input identities do not match controller handoff')
     tooling = manifest.get('tooling')
+    require((manifest.get('version') == 4) == (expected.get('public_input_version') == 4), 'Public input schema differs from protected handoff')
+    if manifest.get('version') == 4:
+        require(type(tooling) is dict and tooling.get('schema') == 2, 'Paired input lacks its tooling proposal')
+        selected = tooling['toolset']
+        encoded = (json.dumps(selected, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False) + '\n').encode()
+        require(hashlib.sha256(encoded).hexdigest() == expected['codex_toolset_sha256'], 'Signed toolset differs from protected handoff')
+    else:
+        selected = tooling
     if 'refresh_tooling_sha256' in expected:
-        require(type(tooling) is dict and tooling['version'] == expected['codex_version'] and
-                tooling['source_sha'] == expected['codex_source_sha'] and tooling['binary']['sha256'] == expected['codex_sha256'],
+        require(type(selected) is dict and selected['version'] == expected['codex_version'] and
+                selected['source_sha'] == expected['codex_source_sha'] and selected['binary']['sha256'] == expected['codex_sha256'],
                 'signed refresh selection differs from authenticated controller handoff')
     else:
         require(tooling is None, 'refresh proof requires protected platform export')

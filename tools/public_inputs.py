@@ -20,6 +20,13 @@ import tempfile
 import time
 import urllib.request
 try:
+    import codex_toolset
+except ModuleNotFoundError:
+    import importlib.util
+    _toolset_spec = importlib.util.spec_from_file_location('codex_toolset', pathlib.Path(__file__).with_name('codex_toolset.py'))
+    codex_toolset = importlib.util.module_from_spec(_toolset_spec)
+    _toolset_spec.loader.exec_module(codex_toolset)
+try:
     import fedora_oci
 except ModuleNotFoundError:
     # -I excludes scriptdir; load only this source-bound immutable sibling.
@@ -56,6 +63,8 @@ EXTRACTION_SECONDS = 120
 VERIFICATION = 'strict-cosign-keyless; Fedora signed-CHECKSUM/OCI verification is separately required; Cosign bootstrap is official HTTPS plus pinned digest; no runtime/model admission'
 ROLES = ('maintenance', 'development')
 PUBLIC_INPUT_KINDS = tuple(f'verified-public-{role}-inputs' for role in ROLES)
+PAIRED_EVIDENCE = (codex_toolset.COMPANION + '.sigstore', 'companion-verification.txt',
+                   'toolset-receipt.json', 'catalog-original.json')
 PROXY_ENV = ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy',
              'all_proxy', 'no_proxy', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE')
 
@@ -78,6 +87,8 @@ def digest(path):
 
 
 def tooling_record(value, revision=None):
+    if type(value) is dict and value.get('schema') == 2:
+        return paired_tooling_record(value, revision)
     names = ('schema kind reviewed_source_sha source_sha tag version release_id assets binary verification_sha256 '
              'approved_pins_match cached_assets')
     require(type(value) is dict and set(value) == set(names.split()) and type(value['schema']) is int and
@@ -104,6 +115,36 @@ def tooling_record(value, revision=None):
     return value
 
 
+def paired_tooling_record(value, revision):
+    codex_toolset.fields(value, 'schema kind reviewed_source_sha toolset assets verification_sha256 cached_assets')
+    require(type(value['schema']) is int and value['schema'] == 2 and value['kind'] == 'dev-pair-verified-codex-toolset-proposal',
+            'unsupported paired tooling proposal')
+    codex_toolset.identity(value['reviewed_source_sha'], 40)
+    require(revision is None or revision == value['reviewed_source_sha'], 'refresh tooling source differs')
+    codex_toolset.validate(value['toolset'])
+    codex_toolset.fields(value['assets'], ' '.join(codex_toolset.ASSETS))
+    for key, asset in value['assets'].items():
+        codex_toolset.blob(asset, MANIFEST_LIMIT if key.endswith('bundle') else codex_toolset.PAYLOAD_LIMIT)
+    require(sum(asset['bytes'] for asset in value['assets'].values()) <= codex_toolset.PAYLOAD_LIMIT,
+            'paired tooling compressed assets exceed their aggregate bound')
+    proof = value['verification_sha256']
+    codex_toolset.fields(proof, 'codex ' + codex_toolset.COMPANION)
+    for digest in proof.values():
+        codex_toolset.identity(digest, 64)
+    cached = value['cached_assets']
+    require(type(cached) is list and all(type(item) is str and item in value['assets'] for item in cached)
+            and cached == sorted(set(cached)), 'invalid paired tooling cached assets')
+    return value
+
+
+def check_reviewed_release(value):
+    if value['toolset']['version'] != codex_toolset.VERSION:
+        return
+    wanted = {key: {'bytes': row[2], 'sha256': row[3]} for key, row in codex_toolset.ASSETS.items()}
+    require(value['toolset'] == codex_toolset.qualified() and value['assets'] == wanted,
+            'latest stable tooling is outside the reviewed paired profile')
+
+
 def read_tooling(path, revision=None):
     raw, _ = capture_regular(path, 64 * 1024)
     value = tooling_record(json.loads(raw), revision)
@@ -114,6 +155,14 @@ def read_tooling(path, revision=None):
 def selected_tooling(tooling=None):
     if tooling is None:
         return ARTIFACTS, '0.169.0', CODEX_SOURCE, CODEX_SHA, CODEX_BYTES
+    if tooling['schema'] == 2:
+        spec = tooling['toolset']
+        assets = dict(ARTIFACTS)
+        base = 'https://github.com/openai/codex/releases/download/' + spec['tag'] + '/'
+        for part, (official, local, _, _) in codex_toolset.ASSETS.items():
+            row = tooling['assets'][part]
+            assets[local] = base + official, row['bytes'], row['sha256']
+        return assets, spec['version'], spec['source_sha'], spec['binary']['sha256'], spec['binary']['bytes']
     tag = tooling['tag']
     assets = dict(ARTIFACTS)
     for part, local, suffix in (('archive', 'codex.tar.gz', 'tar.gz'), ('bundle', 'codex.sigstore', 'sigstore')):
@@ -122,6 +171,18 @@ def selected_tooling(tooling=None):
         assets[local] = url, item['bytes'], item['sha256']
     binary = tooling['binary']
     return assets, tooling['version'], tooling['source_sha'], binary['sha256'], binary['bytes']
+
+
+def transport_limits(version):
+    if version == 4:
+        return codex_toolset.PAYLOAD_LIMIT, codex_toolset.EXPANSION_LIMIT
+    return PAYLOAD_LIMIT, EXPANSION_LIMIT
+
+
+def context_file_limit(tooling, binary_limit):
+    if tooling is None or tooling['schema'] != 2:
+        return binary_limit
+    return max(binary_limit, tooling['toolset']['companion']['bytes'], fedora_oci.ARCHIVE_BYTES, SOURCE_LIMIT)
 
 
 def artifact_receipt(artifacts):
@@ -295,7 +356,7 @@ def fetch_within_limit(output, fedora_cache=None, *, codex_cache=None, tooling=N
             if fedora_cache is not None and name in fedora_oci.ARTIFACTS:
                 snapshot(pathlib.Path(fedora_cache)/name,output/name,size,expected)
                 continue
-            if codex_cache is not None and name in ('codex.tar.gz', 'codex.sigstore', 'cosign'):
+            if codex_cache is not None and name not in fedora_oci.ARTIFACTS:
                 snapshot(pathlib.Path(codex_cache) / name, output / name, size, expected)
                 continue
             started = time.monotonic()
@@ -329,20 +390,33 @@ def extract_codex(archive, destination, tooling=None):
     _, archive_bytes, archive_sha = artifacts['codex.tar.gz']
     require(archive.stat().st_size == archive_bytes and digest(archive) == archive_sha,
             'official Codex archive identity mismatch before expansion')
-    return _parse_codex_archive(archive, destination, size, binary)
+    return _parse_codex_archive(archive, destination, size, binary, elf=tooling is not None and tooling['schema'] == 2)
 
 
-def _parse_codex_archive(archive, destination, expected_bytes, expected_sha):
+def extract_companion(archive, destination, tooling):
+    artifacts = selected_tooling(tooling)[0]
+    _, archive_bytes, archive_sha = artifacts[codex_toolset.COMPANION + '.tar.gz']
+    require(archive.stat().st_size == archive_bytes and digest(archive) == archive_sha,
+            'official Code Mode companion archive identity mismatch before expansion')
+    binary = tooling['toolset']['companion']
+    _parse_codex_archive(archive, destination, binary['bytes'], binary['sha256'],
+                         member=codex_toolset.COMPANION + '-x86_64-unknown-linux-musl', elf=True)
+
+
+def _parse_codex_archive(archive, destination, expected_bytes, expected_sha, *, member='codex-x86_64-unknown-linux-musl', elf=False):
     """Internal parser; production calls only with the fixed verified identities."""
     with tarfile.open(archive, 'r|gz') as source:
         item = source.next()
-        require(item is not None and item.name == 'codex-x86_64-unknown-linux-musl' and
+        require(item is not None and item.name == member and
                 item.type == tarfile.REGTYPE and not item.pax_headers and not item.issparse() and item.size == expected_bytes,
                 'unexpected Codex archive member/type/expansion')
         with source.extractfile(item) as src, open(destination, 'xb') as dst:
             shutil.copyfileobj(src, dst, length=MIB)
         require(source.next() is None, 'Codex archive must contain exactly its official binary')
     require(destination.stat().st_size == expected_bytes and digest(destination) == expected_sha, 'extracted Codex digest mismatch')
+    if elf:
+        with destination.open('rb') as stream:
+            codex_toolset.check_elf(stream.read(20))
 
 
 def signature_args(verifier, bundle, binary, tooling=None):
@@ -391,7 +465,7 @@ def clean_checkout(source, revision, destination, work):
     return destination
 
 
-def inventory(root, binary_limit=CODEX_BYTES):
+def inventory(root, binary_limit=CODEX_BYTES, expansion_limit=EXPANSION_LIMIT):
     result = []
     for path in sorted(root.rglob('*')):
         info = path.lstat()
@@ -401,20 +475,24 @@ def inventory(root, binary_limit=CODEX_BYTES):
             safe_path(name)
             require(info.st_size <= binary_limit, 'payload file exceeds individual byte limit')
             result.append({'path': name, 'bytes': info.st_size, 'sha256': digest(path)})
-    require(len(result) <= FILE_LIMIT and sum(item['bytes'] for item in result) <= EXPANSION_LIMIT, 'payload expansion/file budget exceeded')
+    require(len(result) <= FILE_LIMIT and sum(item['bytes'] for item in result) <= expansion_limit, 'payload expansion/file budget exceeded')
     return result
 
 
-def write_payload(root, files, destination):
-    with open(destination, 'xb') as output, gzip.GzipFile(fileobj=output, mode='wb', filename='', mtime=0) as compressed:
-        with tarfile.open(fileobj=compressed, mode='w|', format=tarfile.USTAR_FORMAT) as archive:
-            for item in files:
-                header = tarfile.TarInfo(item['path'])
-                header.size, header.mode, header.mtime = item['bytes'], 0o444, 0
-                with open(root / item['path'], 'rb') as stream:
-                    archive.addfile(header, stream)
-                require(output.tell() <= PAYLOAD_LIMIT, 'compressed payload byte limit exceeded')
-    require(destination.stat().st_size <= PAYLOAD_LIMIT, 'compressed payload byte limit exceeded')
+def write_payload(root, files, destination, limit=PAYLOAD_LIMIT):
+    with open(destination, 'xb') as output:
+        class BoundedOutput:
+            def write(self, data):
+                require(output.tell() + len(data) <= limit, 'compressed payload byte limit exceeded')
+                return output.write(data)
+
+        with gzip.GzipFile(fileobj=BoundedOutput(), mode='wb', filename='', mtime=0) as compressed:
+            with tarfile.open(fileobj=compressed, mode='w|', format=tarfile.USTAR_FORMAT) as archive:
+                for item in files:
+                    header = tarfile.TarInfo(item['path'])
+                    header.size, header.mode, header.mtime = item['bytes'], 0o444, 0
+                    with open(root / item['path'], 'rb') as stream:
+                        archive.addfile(header, stream)
 
 
 def build(cache, distrobox, output, *, role='maintenance', tooling=None):
@@ -436,7 +514,19 @@ def build_within_limit(cache, distrobox, output, *, role='maintenance', tooling=
                     'executing input helper differs from exact public HEAD')
             if tooling is not None:
                 tooling_record(tooling, revision)
+            paired = tooling is not None and tooling['schema'] == 2
+            transport_version = 4 if paired else 3 if tooling is not None else 2
+            payload_limit, expansion_limit = transport_limits(transport_version)
+            retained_cache = workspace_bytes(cache) if paired else 0
+            if paired:
+                require(command(git(repo, 'show', revision + ':tools/codex_toolset.py'), work)[0] == pathlib.Path(codex_toolset.__file__).read_bytes(),
+                        'executing signed toolset helper differs from exact public HEAD')
+                check_reviewed_release(tooling)
             artifacts, version, codex_source, codex_sha, codex_bytes = selected_tooling(tooling)
+            file_limit = context_file_limit(tooling, codex_bytes)
+            if paired:
+                require(retained_cache + sum(item[1] for item in artifacts.values()) + codex_bytes + 4 * MIB <= WORK_LIMIT,
+                        'paired source capture exceeds the public input work limit')
             for name, (_, size, expected) in artifacts.items():
                 snapshot(pathlib.Path(cache) / name, work / name, size, expected)
             binary = work / 'codex'
@@ -455,7 +545,29 @@ def build_within_limit(cache, distrobox, output, *, role='maintenance', tooling=
                        'verification_output_sha256': hashlib.sha256(proof[0] + proof[1]).hexdigest(),
                        'note': VERIFICATION}
             (retained / 'receipt.json').write_bytes(canonical(receipt))
-            require(workspace_bytes(work) + 160 * MIB <= WORK_LIMIT, 'Fedora verification workspace reserve unavailable')
+            if paired:
+                spec = tooling['toolset']
+                companion = work / codex_toolset.COMPANION
+                bundle = work / (codex_toolset.COMPANION + '.sigstore')
+                require(retained_cache + workspace_bytes(output) + spec['companion']['bytes'] + 4 * MIB <= WORK_LIMIT,
+                        'paired tooling workspace reserve unavailable')
+                extract_companion(work / (codex_toolset.COMPANION + '.tar.gz'), companion, tooling)
+                companion_proof = b''.join(command(signature_args(work / 'cosign', bundle, companion, tooling), work, network=True))
+                require(b'Verified OK' in companion_proof, 'strict Code Mode companion Cosign success evidence missing')
+                shutil.copyfile(bundle, retained / bundle.name)
+                (retained / 'companion-verification.txt').write_bytes(companion_proof)
+                (retained / 'toolset-receipt.json').write_bytes(canonical({
+                    'schema': 1, 'source_sha': revision, 'toolset_sha256': codex_toolset.sha(codex_toolset.canonical(spec)),
+                    'verification_sha256': {'codex': receipt['verification_output_sha256'],
+                                            codex_toolset.COMPANION: hashlib.sha256(companion_proof).hexdigest()},
+                }))
+                binary.chmod(0o500)
+                original_catalog = codex_toolset.catalog_output(binary, spec['binary'], work)
+                (retained / 'catalog-original.json').write_bytes(original_catalog)
+                (work / codex_toolset.CATALOG).write_bytes(codex_toolset.derive_catalog(original_catalog, spec))
+                for name in artifacts.keys() - fedora_oci.ARTIFACTS.keys():
+                    (work / name).unlink()
+            require(retained_cache + workspace_bytes(output) + 160 * MIB <= WORK_LIMIT, 'Fedora verification workspace reserve unavailable')
             with fedora_oci.verified(work) as (plain, fedora_proof):
                 (retained / 'fedora-verification.json').write_bytes(canonical(fedora_proof))
             tree = work / 'payload'
@@ -476,10 +588,14 @@ def build_within_limit(cache, distrobox, output, *, role='maintenance', tooling=
                                    'cache': f'{role_root}/cache/{leaf}',
                                    'credentials': f'/var/lib/dev-pair/credentials/{role}/{leaf}'}}
             inputs = work / 'inputs.json'
+            if paired:
+                manifest['toolset'] = spec
             inputs.write_text(json.dumps(manifest))
-            preparation = command([sys.executable, '-I', str(tree / 'dev-pair/tools/candidate.py'), 'prepare',
-                                   '--manifest', str(inputs), '--binary', str(binary), '--fedora-inputs', str(work), '--output', str(tree / 'context')],
-                                  work, file_limit=codex_bytes + MIB, workspace_reserve=160*MIB)[0]
+            argv = [sys.executable, '-I', str(tree / 'dev-pair/tools/candidate.py'), 'prepare',
+                    '--manifest', str(inputs), '--binary', str(binary), '--fedora-inputs', str(work), '--output', str(tree / 'context')]
+            if paired:
+                argv.extend(('--toolset-inputs', str(work)))
+            preparation = command(argv, work, file_limit=file_limit + MIB, workspace_reserve=160*MIB + retained_cache)[0]
             context = json.loads(preparation)
             evidence = tree / 'evidence'
             evidence.mkdir()
@@ -489,16 +605,22 @@ def build_within_limit(cache, distrobox, output, *, role='maintenance', tooling=
             shutil.copyfile(retained / 'fedora-verification.json', evidence / 'fedora-verification.json')
             if tooling is not None:
                 (evidence / 'tooling.json').write_bytes(canonical(tooling))
-            files = inventory(tree, codex_bytes)
+            if paired:
+                for name in PAIRED_EVIDENCE:
+                    shutil.copyfile(retained / name, evidence / name)
+                for name in ('codex', codex_toolset.COMPANION, codex_toolset.CATALOG):
+                    (work / name).unlink()
+            files = inventory(tree, file_limit, expansion_limit)
             payload = output / f'{role}-inputs.tar.gz'
-            write_payload(tree, files, payload)
-            record = {'version': 2, 'kind': f'verified-public-{role}-inputs', 'fedora': dict(fedora_oci.PROVENANCE), 'source_sha': revision,
+            remaining = WORK_LIMIT - retained_cache - workspace_bytes(output) if paired else payload_limit
+            write_payload(tree, files, payload, min(payload_limit, remaining))
+            record = {'version': transport_version, 'kind': f'verified-public-{role}-inputs', 'fedora': dict(fedora_oci.PROVENANCE), 'source_sha': revision,
                       'standards_sha': STANDARDS, 'distrobox_sha': DBX_SOURCE, 'context_sha256': context['context_sha256'],
                       'artifacts': {name: {'url': url, 'bytes': size, 'sha256': sha} for name, (url, size, sha) in artifacts.items()},
                       'payload': {'sha256': digest(payload), 'bytes': payload.stat().st_size}, 'files': files,
                       'verification': VERIFICATION}
             if tooling is not None:
-                record.update(version=3, tooling=tooling)
+                record['tooling'] = tooling
             validate_manifest(record)
             (output / 'manifest.json').write_bytes(canonical(record))
             return {'manifest_sha256': digest(output / 'manifest.json'), 'payload_sha256': digest(payload),
@@ -524,22 +646,26 @@ def cleanup_failed_build(output):
 def validate_manifest(obj):
     def keys(value, names):
         require(type(value) is dict and set(value) == set(names.split()), 'missing or unknown manifest fields')
-    refreshed = type(obj) is dict and obj.get('version') == 3
+    refreshed = type(obj) is dict and obj.get('version') in (3, 4)
     keys(obj, 'version kind source_sha standards_sha distrobox_sha context_sha256 artifacts payload files verification fedora'
          + (' tooling' if refreshed else ''))
-    require(type(obj['version']) is int and obj['version'] in (2, 3) and obj['kind'] in PUBLIC_INPUT_KINDS,
+    require(type(obj['version']) is int and obj['version'] in (2, 3, 4) and obj['kind'] in PUBLIC_INPUT_KINDS,
             'unsupported public-input manifest version/kind')
     require(obj['fedora'] == fedora_oci.PROVENANCE, 'signed Fedora provenance mismatch')
     require(re.fullmatch('[0-9a-f]{40}', obj['source_sha']) and obj['standards_sha'] == STANDARDS and
             obj['distrobox_sha'] == DBX_SOURCE and re.fullmatch('[0-9a-f]{64}', obj['context_sha256']), 'manifest identity mismatch')
     tooling = tooling_record(obj['tooling'], obj['source_sha']) if refreshed else None
+    paired = obj['version'] == 4
+    require(not refreshed or tooling['schema'] == (2 if paired else 1), 'public-input version and tooling profile differ')
+    payload_limit, expansion_limit = transport_limits(obj['version'])
     artifacts, _, _, _, binary_limit = selected_tooling(tooling)
+    file_limit = context_file_limit(tooling, binary_limit)
     require(canonical(obj['artifacts']) == canonical({name: {'url': url, 'bytes': size, 'sha256': sha}
                                 for name, (url, size, sha) in artifacts.items()}) and obj['verification'] == VERIFICATION,
             'public artifact verification contract mismatch')
     keys(obj['payload'], 'sha256 bytes')
     require(re.fullmatch('[0-9a-f]{64}', obj['payload']['sha256']) and type(obj['payload']['bytes']) is int and
-            0 < obj['payload']['bytes'] <= PAYLOAD_LIMIT, 'invalid payload identity/size')
+            0 < obj['payload']['bytes'] <= payload_limit, 'invalid payload identity/size')
     require(type(obj['files']) is list and 1 <= len(obj['files']) <= FILE_LIMIT, 'invalid payload inventory')
     names = []
     total = 0
@@ -550,15 +676,28 @@ def validate_manifest(obj):
         if '.git' in (part.lower() for part in path.parts):
             require(re.fullmatch(r'(dev-pair|distrobox)/\.git/(HEAD|config|shallow|refs/heads/public-input|objects/pack/pack-[0-9a-f]{40}\.(pack|idx|rev))', item['path']),
                     'undeclared Git metadata denied')
-        require(type(item['bytes']) is int and 0 <= item['bytes'] <= binary_limit and
+        require(type(item['bytes']) is int and 0 <= item['bytes'] <= file_limit and
                 re.fullmatch('[0-9a-f]{64}', item['sha256']), 'invalid file identity/size')
         names.append(item['path'])
         total += item['bytes']
-    require(names == sorted(set(names)) and total <= EXPANSION_LIMIT, 'duplicate/unsorted/oversized payload inventory')
+    require(names == sorted(set(names)) and total <= expansion_limit, 'duplicate/unsorted/oversized payload inventory')
     required = {'context/' + name for name in ('inputs.json', 'codex', 'candidate.json', 'Containerfile', *fedora_oci.FILES)}
     required |= {'evidence/codex.sigstore', 'evidence/cosign-verification.txt', 'evidence/verification-receipt.json', 'evidence/fedora-verification.json'}
     if refreshed:
         required.add('evidence/tooling.json')
+    if paired:
+        required |= {'context/' + codex_toolset.COMPANION, 'context/' + codex_toolset.CATALOG}
+        required.update('evidence/' + name for name in PAIRED_EVIDENCE)
+        toolset = tooling['toolset']
+        exact = {'context/codex': toolset['binary'], 'context/' + codex_toolset.COMPANION: toolset['companion'],
+                 'context/' + codex_toolset.CATALOG: toolset['catalog']['derived'],
+                 'evidence/catalog-original.json': toolset['catalog']['original'],
+                 'evidence/codex.sigstore': tooling['assets']['bundle'],
+                 'evidence/' + codex_toolset.COMPANION + '.sigstore': tooling['assets']['companion_bundle']}
+        inventory_by_name = {row['path']: {'bytes': row['bytes'], 'sha256': row['sha256']} for row in obj['files']}
+        require(all(inventory_by_name.get(name) == wanted for name, wanted in exact.items()), 'signed toolset payload inventory differs')
+        require({name for name in names if name.startswith(('context/', 'evidence/'))} == required,
+                'unexpected paired context or evidence file')
     for repo in ('dev-pair', 'distrobox'):
         required |= {repo + '/.git/' + name for name in ('HEAD', 'config', 'shallow', 'refs/heads/public-input')}
     require(required <= set(names), 'incomplete public-input payload')
@@ -595,11 +734,12 @@ def extract(payload, manifest_path, expected_manifest_sha, destination, *, role=
 
 
 def _extract_captured(payload, record, destination):
+    payload_limit, expansion_limit = transport_limits(record['version'])
     destination = private_directory(destination)
     try:
         with tempfile.TemporaryDirectory(prefix='expand-', dir=destination) as temporary:
             compressed = pathlib.Path(temporary) / 'payload.gz'
-            _, actual_sha = capture_regular(payload, PAYLOAD_LIMIT, exact_size=record['payload']['bytes'], destination=compressed)
+            _, actual_sha = capture_regular(payload, payload_limit, exact_size=record['payload']['bytes'], destination=compressed)
             require(actual_sha == record['payload']['sha256'], 'payload identity mismatch')
             raw = pathlib.Path(temporary) / 'payload.tar'
             count = 0
@@ -609,7 +749,7 @@ def _extract_captured(payload, record, destination):
                     if not block:
                         break
                     count += len(block)
-                    require(count <= EXPANSION_LIMIT + 4 * MIB, 'compressed payload expansion limit exceeded')
+                    require(count <= expansion_limit + 4 * MIB, 'compressed payload expansion limit exceeded')
                     dst.write(block)
             expected = {item['path']: item for item in record['files']}
             seen = set()
@@ -638,12 +778,36 @@ def _extract_captured(payload, record, destination):
                         (metadata / 'HEAD').read_text() == 'ref: refs/heads/public-input\n' and
                         (metadata / 'refs/heads/public-input').read_text() == revision + '\n' and
                         (metadata / 'shallow').read_text() == revision + '\n', 'unsafe Git metadata contents')
+            if record['version'] == 4:
+                validate_paired_evidence(destination, record['tooling'])
         return {'source_sha': record['source_sha'], 'context_sha256': record['context_sha256'],
                 'files': len(record['files']), 'extracted': str(destination),
                 'verification': 'trusted-manifest transport integrity; no remote authentication or runtime admission'}
     except BaseException:
         shutil.rmtree(destination)
         raise
+
+
+def validate_paired_evidence(root, tooling):
+    spec = paired_tooling_record(tooling, None)['toolset']
+    evidence = root / 'evidence'
+    for name in ('codex', codex_toolset.COMPANION):
+        with (root / 'context' / name).open('rb') as binary:
+            codex_toolset.check_elf(binary.read(20))
+    original, _ = capture_regular(evidence / 'catalog-original.json', codex_toolset.CATALOG_LIMIT)
+    derived, _ = capture_regular(root / 'context' / codex_toolset.CATALOG, codex_toolset.CATALOG_LIMIT)
+    require(codex_toolset.derive_catalog(original, spec) == derived, 'signed stock catalog derivation differs')
+    raw, _ = capture_regular(evidence / 'toolset-receipt.json', 4096)
+    receipt = json.loads(raw, object_pairs_hook=codex_toolset.unique)
+    transcripts = {'codex': 'cosign-verification.txt', codex_toolset.COMPANION: 'companion-verification.txt'}
+    proofs = {}
+    for name, file in transcripts.items():
+        transcript, digest = capture_regular(evidence / file, SOURCE_LIMIT)
+        require(b'Verified OK' in transcript, 'paired signature verification evidence is incomplete')
+        proofs[name] = digest
+    expected = {'schema': 1, 'source_sha': tooling['reviewed_source_sha'],
+                'toolset_sha256': codex_toolset.sha(codex_toolset.canonical(spec)), 'verification_sha256': proofs}
+    require(raw == canonical(expected) and receipt == expected, 'signed companion or catalog receipt differs')
 
 
 def main():

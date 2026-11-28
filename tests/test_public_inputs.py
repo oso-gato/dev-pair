@@ -156,6 +156,65 @@ class PublicInputsTests(unittest.TestCase):
         self.assertEqual(inputs.inventory(tree), inputs.inventory(self.root / 'extracted'))
         self.assertFalse((self.root / 'extracted/dev-pair/.git/hooks').exists())
 
+    def test_paired_transport_binds_both_signatures_and_stock_catalog_without_turning_shape_into_qualification(self):
+        tree, payload, manifest, record = self.fixture_payload()
+        profile = inputs.codex_toolset
+        spec = profile.qualified()
+        spec.update(version='0.173.0', tag='rust-v0.173.0')
+        row = {'slug': profile.MODEL, 'tool_mode': 'code_mode_only', 'use_responses_lite': True,
+               'supported_reasoning_levels': [{'effort': profile.EFFORT}]}
+        original = profile.canonical({'models': [row, {'slug': 'another', 'untouched': True}]})
+        transformed = {**row, 'use_responses_lite': False}
+        derived = profile.canonical({'models': [transformed, {'slug': 'another', 'untouched': True}]})
+
+        def info(data):
+            return {'bytes': len(data), 'sha256': profile.sha(data)}
+
+        elf = b'\x7fELF\x02\x01' + bytes(12) + b'\x3e\x00'
+        cli, companion = elf + b'test CLI', elf + b'test companion'
+        cli_bundle, helper_bundle = b'CLI bundle fixture', b'companion bundle fixture'
+        prepared = {'context/codex': cli, 'context/' + profile.COMPANION: companion, 'context/' + profile.CATALOG: derived,
+                    'evidence/codex.sigstore': cli_bundle, 'evidence/' + profile.COMPANION + '.sigstore': helper_bundle,
+                    'evidence/catalog-original.json': original}
+        spec.update(binary=info(cli), companion=info(companion), catalog={
+            'original': info(original), 'derived': info(derived),
+            'original_row_sha256': profile.sha(profile.canonical(row)), 'derived_row_sha256': profile.sha(profile.canonical(transformed)),
+        })
+        tool_assets = {key: {'bytes': asset[2], 'sha256': asset[3]} for key, asset in profile.ASSETS.items()}
+        tool_assets.update(bundle=info(cli_bundle), companion_bundle=info(helper_bundle))
+        proofs = {name: profile.sha(b'Verified OK fixture\n') for name in ('codex', profile.COMPANION)}
+        tooling = {'schema': 2, 'kind': 'dev-pair-verified-codex-toolset-proposal', 'reviewed_source_sha': record['source_sha'],
+                   'toolset': spec, 'assets': tool_assets, 'verification_sha256': proofs, 'cached_assets': []}
+        prepared.update({'evidence/tooling.json': inputs.canonical(tooling),
+                         'evidence/cosign-verification.txt': b'Verified OK fixture\n',
+                         'evidence/companion-verification.txt': b'Verified OK fixture\n',
+                         'evidence/toolset-receipt.json': inputs.canonical({'schema': 1, 'source_sha': record['source_sha'],
+                             'toolset_sha256': profile.sha(profile.canonical(spec)), 'verification_sha256': proofs})})
+        for name, data in prepared.items():
+            (tree / name).write_bytes(data)
+        assets = inputs.selected_tooling(tooling)[0]
+        record.update(version=4, tooling=tooling, artifacts={name: {'url': url, 'bytes': size, 'sha256': sha}
+                      for name, (url, size, sha) in assets.items()}, files=inputs.inventory(tree))
+        payload.unlink()
+        inputs.write_payload(tree, record['files'], payload, profile.PAYLOAD_LIMIT)
+        record['payload'] = info(payload.read_bytes())
+        manifest.write_bytes(inputs.canonical(record))
+        result = inputs.extract(payload, manifest, inputs.digest(manifest), self.root / 'paired')
+        self.assertEqual(result['files'], len(record['files']))
+        changed_first = copy.deepcopy(tooling)
+        changed_first['toolset'].update(version=profile.VERSION, tag=profile.TAG)
+        with self.assertRaisesRegex(ValueError, 'outside the reviewed'):
+            inputs.check_reviewed_release(changed_first)
+        bad = copy.deepcopy(record)
+        helper = next(row for row in bad['files'] if row['path'] == 'evidence/' + profile.COMPANION + '.sigstore')
+        helper.update(info(cli_bundle))
+        with self.assertRaisesRegex(ValueError, 'toolset payload inventory'):
+            inputs.validate_manifest(bad)
+        bad = copy.deepcopy(record)
+        bad['version'] = 3
+        with self.assertRaisesRegex(ValueError, 'version and tooling profile differ'):
+            inputs.validate_manifest(bad)
+
     @contextlib.contextmanager
     def replace_after_open(self, target, replacement):
         real_os_open, real_open = inputs.os.open, builtins.open
