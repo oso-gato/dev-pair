@@ -1,8 +1,10 @@
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -307,3 +309,184 @@ class FedoraKernelStorageTests(unittest.TestCase):
                 probe.cleanup()
         release.assert_not_called()
         self.assertTrue(self.lease.is_dir())
+
+
+class HostedMapperTests(unittest.TestCase):
+    device = '253:7'
+
+    def status(self, *, target=b'linear', text=None, flags=None, count=1):
+        if text is None:
+            text = b'target_name=linear,target_version=1.4.0,device_name=259:1,start=8;\0'
+        raw = storage.dm_request(self.device)
+        size = 312 + 40 + len(text)
+        fields = (4, 48, 0, size, 312, count, 1,
+                  storage.DM_READ | storage.DM_ACTIVE if flags is None else flags,
+                  12, 0, storage.dm_device(253, 7))
+        storage.DM_HEADER.pack_into(raw, 0, *fields)
+        storage.DM_TARGET.pack_into(raw, 312, 0, 4096, 0, (size - 312 + 7) & ~7, target.ljust(16, b'\0'))
+        raw[352:size] = text
+        return raw
+
+    def test_fixed_ima_request_and_single_live_target_decoder(self):
+        raw = storage.dm_request(self.device)
+        flags = (1 << 19) | (1 << 11) | (1 << 15)
+        self.assertEqual(storage.DM_TABLE_STATUS, 0xC138FD0C)
+        self.assertEqual(len(raw), 16384)
+        self.assertEqual(storage.DM_HEADER.unpack_from(raw),
+                         (4, 48, 0, 16384, 312, 0, 0, flags, 0, 0, (253 << 8) | 7))
+        self.assertEqual(raw[48:], bytes(16384 - 48))
+        self.assertEqual(storage.dm_status(self.status(), self.device), (12, 4096, '1.4.0', '259:1', 8))
+        for target, expected in ((b'thin-pool', 'thin'), (b'striped', 'striped'), (b'crypt', 'crypt'),
+                                 (b'snapshot-origin', 'snapshot'), (b'unrecognized', 'other')):
+            with self.subTest(target=target), self.assertRaisesRegex(storage.StorageBlocked, '^' + expected + '$'):
+                storage.dm_status(self.status(target=target, text=b'unreported metadata\0'), self.device)
+        for flags in (storage.DM_READ, *(storage.DM_READ | storage.DM_ACTIVE | additional for additional in
+                                          (1 << 0, 1 << 1, 1 << 6, 1 << 8, 1 << 17, 1 << 18))):
+            with self.subTest(flags=flags), self.assertRaisesRegex(storage.StorageBlocked, '^state$'):
+                storage.dm_status(self.status(flags=flags), self.device)
+        with self.assertRaisesRegex(storage.StorageBlocked, '^multiple$'):
+            storage.dm_status(self.status(count=2), self.device)
+        with self.assertRaisesRegex(storage.StorageBlocked, '^layout$'):
+            storage.dm_status(self.status(text=b'truncated\0'), self.device)
+
+    def test_live_read_uses_one_fixed_control_ioctl_and_wipes_raw_result(self):
+        control = SimpleNamespace(st_mode=stat.S_IFCHR | 0o600, st_uid=0, st_rdev=os.makedev(10, 236))
+        request = storage.dm_request(self.device)
+        captured = []
+
+        def kernel_reply(fd, request_code, data):
+            self.assertEqual((fd, request_code, data), (22, 0xC138FD0C, request))
+            data[:] = self.status()
+            captured.append(data)
+
+        with (mock.patch.object(storage, 'fixed_scalar', return_value=b'10:236') as device,
+              mock.patch.object(storage, 'open_directory', return_value=21) as directory,
+              mock.patch.object(storage.os, 'stat', return_value=control),
+              mock.patch.object(storage.os, 'open', return_value=22) as opened,
+              mock.patch.object(storage.os, 'fstat', return_value=control),
+              mock.patch.object(storage.os, 'close') as close,
+              mock.patch.object(storage.fcntl, 'ioctl', side_effect=kernel_reply) as invoke,
+              mock.patch.object(storage, 'linear_geometry', return_value=(1, 2)) as geometry):
+            self.assertRegex(storage.live_linear(self.device), r'^[0-9a-f]{64}$')
+            directory.assert_called_once_with('/dev/mapper')
+            self.assertEqual(str(device.call_args.args[0]), '/sys/class/misc/device-mapper/dev')
+            opened.assert_called_once_with('control', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=21)
+            invoke.assert_called_once()
+            self.assertEqual(captured, [bytes(16384)])
+            geometry.assert_called_once_with(self.device, (12, 4096, '1.4.0', '259:1', 8))
+            self.assertEqual(close.call_args_list, [mock.call(22), mock.call(21)])
+
+    def test_terminal_geometry_and_holder_requirements(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        sysfs = root / 'dev-block'
+        sysfs.mkdir()
+        mapper, disk = root / 'dm-7', root / 'nvme0n1'
+        leaf = disk / 'nvme0n1p1'
+        disk.mkdir()
+        for node, device, seq, size in ((mapper, self.device, 12, 4096),
+                                        (disk, '259:0', 90, 10000), (leaf, '259:1', None, 4104)):
+            node.mkdir(exist_ok=True)
+            (node / 'holders').mkdir()
+            (node / 'slaves').mkdir()
+            for name, value in (('dev', device), ('ro', 0), ('diskseq', seq), ('size', size)):
+                if value is not None:
+                    (node / name).write_text(str(value) + '\n')
+            (sysfs / device).symlink_to(node)
+        (leaf / 'partition').write_text('1\n')
+        (leaf / 'start').write_text('1000\n')
+        (mapper / 'slaves' / leaf.name).symlink_to(leaf)
+        (leaf / 'holders' / mapper.name).symlink_to(mapper)
+        status = storage.dm_status(self.status(), self.device)
+        measured = storage.linear_geometry(self.device, status, sysfs)
+        self.assertEqual(measured[-3:], (4104, 1000, 8))
+        for path, new in ((disk / 'diskseq', '91\n'), (leaf / 'start', '1001\n')):
+            old = path.read_text()
+            path.write_text(new)
+            self.assertNotEqual(storage.linear_geometry(self.device, status, sysfs), measured)
+            path.write_text(old)
+        with self.assertRaisesRegex(storage.StorageBlocked, 'topology'):
+            storage.linear_geometry(self.device, (*status[:-1], 9), sysfs)
+        extra = disk / 'holders' / 'competitor'
+        extra.symlink_to(mapper)
+        with self.assertRaisesRegex(storage.StorageBlocked, 'topology'):
+            storage.linear_geometry(self.device, status, sysfs)
+        extra.unlink()
+        (mapper / 'slaves' / leaf.name).unlink()
+        (mapper / 'slaves' / disk.name).symlink_to(disk)
+        (disk / 'holders' / mapper.name).symlink_to(mapper)
+        self.assertEqual(storage.linear_geometry(self.device, (*status[:3], '259:0', 5904), sysfs)[-3:], (10000, 0, 5904))
+
+    def test_mapper_binding_change_blocks_next_allocation_and_cleanup(self):
+        lease = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fd = storage.open_directory(lease)
+        mount = storage.fd_mount_id(fd)
+        os.close(fd)
+        rows = [(mount, storage.device_name(lease.stat().st_dev), Path('/'), Path('/'), ['rw'], [], 'ext4', ['rw'])]
+        fs = SimpleNamespace(f_frsize=4096, f_bavail=storage.INITIAL_PARENT_FREE // 4096, f_favail=4, f_flag=0)
+        helper = mock.Mock(side_effect=['a'*64, 'b'*64, 'a'*64])
+        kernel = storage.KernelStorage(lease, mock.Mock(), helper)
+        self.addCleanup(kernel.close_mapper)
+        with (mock.patch.object(storage, 'mount_table', return_value=rows),
+              mock.patch.object(storage, 'verify_native_device', side_effect=storage.MapperParent),
+              mock.patch.object(storage.os, 'fstatvfs', return_value=fs),
+              mock.patch.object(kernel.overhead, 'configure') as overhead,
+              mock.patch.object(kernel.overlay, 'configure') as overlay,
+              mock.patch.object(kernel.overhead, 'release') as release):
+            with self.assertRaisesRegex(storage.StorageBlocked, 'binding changed'):
+                kernel.configure()
+            overhead.assert_called_once()
+            overlay.assert_not_called()
+            self.assertEqual(storage.identity(os.fstat(kernel.mapper_fd)), kernel.lease_identity)
+            self.assertEqual(helper.call_args.args, (lease, kernel.lease_identity, mount))
+            with self.assertRaisesRegex(storage.StorageBlocked, 'binding changed'):
+                kernel.release()
+            release.assert_not_called()
+
+    def test_mapper_drift_reaps_processes_before_preserving_owned_storage(self):
+        lease = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        probe = ci.Probe('a'*40, lease)
+        probe.storage.mapper_fd = storage.open_directory(lease)
+        descriptor = probe.storage.mapper_fd
+        probe.storage.started = probe.engine_activity = True
+        with (mock.patch.object(probe.storage, 'parent_free', side_effect=storage.StorageBlocked('linear mapper binding changed')),
+              mock.patch.object(probe, 'reconcile_processes') as reconcile,
+              mock.patch.object(probe.storage, 'release') as release,
+              mock.patch.object(probe.storage, 'verify_engine_mount') as verify):
+            with self.assertRaisesRegex(storage.StorageBlocked, 'binding changed'):
+                probe.cleanup()
+            reconcile.assert_called_once()
+            release.assert_not_called()
+            verify.assert_not_called()
+            self.assertTrue(lease.exists())
+            with self.assertRaises(OSError):
+                os.fstat(descriptor)
+
+    def test_root_wrapper_uses_exact_sealed_source_and_projected_output(self):
+        lease = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        probe = ci.Probe('a'*40, lease)
+        self.addCleanup(lambda: probe.mapper_helper.close() if probe.mapper_helper is not None else None)
+        source = Path(storage.__file__).read_bytes()
+        evil = b'PRIVATE: discarded payload\n'
+        with (mock.patch.object(ci, 'run_small', return_value=source) as inspect_source,
+              mock.patch.object(ci.os, 'getpid', return_value=1),
+              mock.patch.object(ci.os, 'getuid', return_value=1000),
+              mock.patch.object(ci.subprocess, 'run', side_effect=(
+                  subprocess.CompletedProcess([], 0, b'linear ' + b'1'*64 + b'\n'),
+                  subprocess.CompletedProcess([], 0, evil),
+                  subprocess.CompletedProcess([], 0, b'thin\n'))) as invoke):
+            self.assertEqual(probe.measure_mapper(lease, probe.scratch_identity, '90'), '1'*64)
+            for reason in ('unavailable', 'thin'):
+                with self.assertRaisesRegex(storage.StorageBlocked, reason) as caught:
+                    probe.measure_mapper(lease, probe.scratch_identity, '90')
+                self.assertNotIn('PRIVATE', str(caught.exception))
+                self.assertEqual(probe.report['kernel_storage_mapper'], reason)
+            inspect_source.assert_called_once()
+            self.assertEqual(inspect_source.call_args.args[0][-2:], ['blob', 'a'*40 + ':tools/fedora_ci_storage.py'])
+            for call in invoke.call_args_list:
+                argv = call.args[0]
+                self.assertEqual(argv[5:14], ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'LANG=C.UTF-8',
+                                              '/usr/bin/python3', '-IBS', '/proc/self/fd/0', 'measure-linear', str(lease)])
+                self.assertEqual(call.kwargs['stderr'], subprocess.DEVNULL)
+                self.assertLessEqual(call.kwargs['timeout'], 2)
+                self.assertEqual(storage.fcntl.fcntl(call.kwargs['stdin'], storage.fcntl.F_GET_SEALS), storage.DM_SEALS)
+            self.assertNotIn('1'*64, json.dumps(probe.report))

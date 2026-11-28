@@ -7,6 +7,7 @@ Runs the maintenance or development producer path with public verified inputs.
 import argparse
 import base64
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -769,7 +770,8 @@ class Probe:
         info = root.lstat()
         require(stat.S_ISDIR(info.st_mode) and not root.is_symlink() and info.st_uid == os.getuid(),
                 'scratch must be an owned nonsymlink directory')
-        self.storage = kernel_storage.KernelStorage(root, self.privileged)
+        self.storage = kernel_storage.KernelStorage(root, self.privileged, self.measure_mapper)
+        self.mapper_helper = None
         self.root = self.storage.overhead.path
         self.overlay = self.storage.overlay.path
         require(all(len(os.fsencode(self.root / name)) <= 50 for name in ('graph', 'runroot', 'tmp')),
@@ -826,6 +828,51 @@ class Probe:
         require(seconds > 0, 'kernel storage operation deadline exhausted')
         return run_small(['/usr/bin/sudo', '-n', '/usr/bin/timeout', '--signal=TERM', '--kill-after=1s',
                           f'{seconds:.6f}s', *args], timeout=seconds + 2)
+
+    def seal_mapper_helper(self, seconds):
+        source = run_small(['/usr/bin/git', '-C', str(self.repo), 'cat-file', 'blob',
+                            self.source + ':tools/fedora_ci_storage.py'], timeout=seconds)
+        require(0 < len(source) <= 65536 and sha256(source) == self.report['storage_controller_sha256'],
+                'exact linear mapper helper source unavailable')
+        fd = os.memfd_create('dev-pair-storage', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        with contextlib.ExitStack() as stack:
+            script = stack.enter_context(os.fdopen(fd, 'w+b'))
+            script.write(source)
+            script.flush()
+            fcntl.fcntl(fd, fcntl.F_ADD_SEALS, kernel_storage.DM_SEALS)
+            script.seek(0)
+            self.mapper_helper = script
+            stack.pop_all()
+
+    def measure_mapper(self, lease, identity, mount):
+        remaining = signal.getitimer(signal.ITIMER_REAL)[0]
+        now = time.monotonic()
+        end = min(now + 2, self.phase_end or now + 2, now + (remaining or 2))
+        reason = 'unavailable'
+        try:
+            require(os.getpid() == 1 and os.getuid() != 0 and end > now, 'linear mapper controller unavailable')
+            if self.mapper_helper is None:
+                self.seal_mapper_helper(end - time.monotonic())
+            seconds = end - time.monotonic()
+            require(seconds > .05, 'linear mapper deadline exhausted')
+            argv = ['/usr/bin/sudo', '-n', '/usr/bin/timeout', '--signal=KILL', f'{seconds-.05:.6f}s',
+                    '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'LANG=C.UTF-8',
+                    '/usr/bin/python3', '-IBS', '/proc/self/fd/0', 'measure-linear',
+                    str(lease), str(identity[0]), str(identity[1]), mount, self.source]
+            result = subprocess.run(argv, stdin=self.mapper_helper, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    env=SAFE_ENV, timeout=seconds)
+            if result.returncode == 0:
+                valid = re.fullmatch(rb'linear ([0-9a-f]{64})\n', result.stdout)
+                if valid:
+                    self.report['kernel_storage_mapper'] = 'linear'
+                    return valid[1].decode()
+                observed = result.stdout.decode('ascii', errors='ignore').removesuffix('\n')
+                if observed in kernel_storage.DM_REFUSALS and result.stdout == (observed + '\n').encode():
+                    reason = observed
+        except (Blocked, OSError, ValueError, subprocess.SubprocessError):
+            pass
+        self.report['kernel_storage_mapper'] = reason
+        raise kernel_storage.StorageBlocked('native linear mapper verification blocked (' + reason + ')')
 
     def phase(self, name, status, detail):
         self.report['phases'][name] = {'status': status, 'detail': evidence_tail(detail, 4000)}
@@ -1252,6 +1299,15 @@ class Probe:
         raise Blocked('native process cleanup unresolved; owned storage preserved')
 
     def cleanup(self):
+        try:
+            self.cleanup_owned()
+        finally:
+            self.storage.close_mapper()
+            if self.mapper_helper is not None:
+                self.mapper_helper.close()
+                self.mapper_helper = None
+
+    def cleanup_owned(self):
         # No system reset, prune, shared storage deletion or runner cleanup.
         # Rootful storage exists solely below the controller's mkdtemp leaf.
         info = self.lease.lstat()
@@ -1261,6 +1317,14 @@ class Probe:
             require(self.storage.started, 'image copy worker unresolved; owned scratch preserved')
             self.reconcile_processes()
             self.image_copy_active = False
+        if self.storage.mapper_fd is not None and self.storage.started:
+            try:
+                self.storage.parent_free(reserve=False)
+            except (OSError, ValueError):
+                # Process teardown needs no backing access. A changed map
+                # must leave its files and mounts for separate reconciliation.
+                self.reconcile_processes()
+                raise
         if self.engine_activity:
             self.storage.verify_engine_mount()
             for path, expected in self.engine_paths.items():
@@ -1318,6 +1382,8 @@ class Probe:
         return 0 if all(p['status'] == 'pass' for p in self.report['phases'].values()) else 2
 
     def finish_report(self):
+        if self.storage.mapper_changed:
+            self.report['kernel_storage_mapper'] = 'binding-changed'
         emit_json('DP_REPORT', self.report)
         summary = os.environ.get('GITHUB_STEP_SUMMARY')
         if not summary:

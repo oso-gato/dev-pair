@@ -142,6 +142,9 @@ class Export:
         probe.storage.parent_free(planned + EXPORT_VOLUME + overlap + kernel.PARENT_HEADROOM)
 
     def allocate(self, probe):
+        if probe.storage.mapper_fd is not None:
+            overlap = ARCHIVE_LIMIT if self.final.parent.stat().st_dev == probe.lease.stat().st_dev else 0
+            probe.storage.parent_free(EXPORT_VOLUME + overlap + kernel.PARENT_HEADROOM)
         self.volume = kernel.Volume(probe.lease, 'release', EXPORT_VOLUME, 3072, probe.privileged)
         self.volume.configure()
         probe.report['release_storage'] = self.volume.observe(kernel.mount_table())
@@ -198,8 +201,8 @@ class Export:
 
 
 class OuterStorage(kernel.KernelStorage):
-    def __init__(self, lease, privileged):
-        super().__init__(lease, privileged)
+    def __init__(self, lease, privileged, measure_mapper=None):
+        super().__init__(lease, privileged, measure_mapper)
         self.volumes = (self.overhead,)
 
     def configure(self):
@@ -405,7 +408,7 @@ def entered(source, role, parent, *, rpm_cache=None):
         ci.public.tooling_record(export.tooling, source)
     probe = ci.Probe(source, root, role if role in ci.SCENARIOS else 'maintenance', release=export)
     if role == 'devbox':
-        probe.storage = OuterStorage(root, probe.privileged)
+        probe.storage = OuterStorage(root, probe.privileged, probe.measure_mapper)
         if rpm_cache is not None:
             return execute_devbox(probe, rpm_cache=checked_cache(role, *rpm_cache))
         return execute_devbox(probe)
