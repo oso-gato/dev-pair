@@ -1922,7 +1922,8 @@ class Gptbox(Bootstrap):
             if prior['phase'] == 'complete':
                 if not self.path('/usr/bin/git').exists():
                     raise Blocked('completed maintenance host lacks its verified Git prerequisite')
-                self.maintenance_host_readiness(expected)
+                ready = self.maintenance_host_readiness(expected)
+                self._validate_host_ready(ready, revision, expected)
                 return {**target, 'kind': 'maintenance-host-prerequisites', 'reused': True, 'job_admission': False}
             if not retry or len(phases) == 2:
                 raise Blocked('partial maintenance host preparation requires its bounded exact-target retry')
@@ -1935,7 +1936,8 @@ class Gptbox(Bootstrap):
             if desired != preparation._host_desired('core', target['bootstrap_sources'], expected).encode():
                 raise Blocked('maintenance host request conflicts with protected existing bootstrap intent')
             if raw is None and os.path.lexists(self.path(STATE + '/prepared')):
-                self.maintenance_host_readiness(expected)
+                ready = self.maintenance_host_readiness(expected)
+                self._validate_host_ready(ready, revision, expected)
                 return {**target, 'kind': 'maintenance-host-prerequisites', 'reused': True, 'job_admission': False}
         for unit in record['native_units']:
             preparation.run.reconcile_native(('--unit=' + unit, '--description=dev-pair-owned-' + unit), {})

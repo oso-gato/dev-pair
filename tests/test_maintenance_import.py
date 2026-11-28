@@ -1,6 +1,6 @@
 """Test exact local admission and command ordering with a mocked native engine."""
 
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -266,6 +266,57 @@ class MaintenanceImportTests(unittest.TestCase):
         self.assertEqual(self.app.path(g.STATE + '/prepared').read_bytes(), self.app.path(g.STATE + '/desired.json').read_bytes())
         self.assertFalse(any('build' in args or 'load' in args for args, _ in self.app.run.calls))
 
+    def test_host_preparation_replay_requires_readiness_for_exact_target(self):
+        self.prepare()
+        git = self.app.path('/usr/bin/git')
+        git.parent.mkdir(parents=True, exist_ok=True)
+        git.touch()
+        intent_path = self.app.path(g.MAINTENANCE_HOST_INTENT)
+        intent = json.loads(intent_path.read_bytes())
+        desired_path = g.STATE + '/desired.json'
+        ready_path = g.STATE + '/host-ready.json'
+        prepared_path = g.STATE + '/prepared'
+        _, desired = self.app.read_config_record(desired_path)
+        _, ready = self.app.read_config_record(ready_path)
+        arguments = ('--bootstrap-source', '192.0.2.1/32', '--apply')
+        reused = {**intent['target'], 'kind': 'maintenance-host-prerequisites',
+                  'reused': True, 'job_admission': False}
+        for completed_intent in (True, False):
+            if not completed_intent:
+                intent_path.unlink()
+            snapshots = (
+                ('matching', desired, ready),
+                ('other-source', desired, {**ready, 'source_sha': '7' * 40}),
+                ('other-context', {**desired, 'gptbox_context_sha256': '7' * 64},
+                 {**ready, 'context_sha256': '7' * 64}),
+                ('older-bootstrap', {**desired, 'bootstrap_sha256': '8' * 64},
+                 {**ready, 'bootstrap_sha256': '8' * 64}),
+                ('previous-release', {**desired, 'gptbox_context_sha256': '7' * 64, 'bootstrap_sha256': '8' * 64},
+                 {**ready, 'source_sha': '7' * 40, 'context_sha256': '7' * 64, 'bootstrap_sha256': '8' * 64}),
+            )
+            for version, saved_desired, saved_ready in snapshots:
+                with self.subTest(completed_intent=completed_intent, version=version):
+                    desired_bytes = g.image_inputs_bytes(saved_desired)
+                    ready_bytes = g.image_inputs_bytes({**saved_ready, 'desired_sha256': g.sha(desired_bytes)})
+                    for path, data in ((desired_path, desired_bytes), (prepared_path, desired_bytes),
+                                       (ready_path, ready_bytes)):
+                        self.app.atomic(path, data.decode(), expected=self.app.text(path))
+                    with (patch.object(self.app, 'atomic') as write, patch.object(self.app, 'setup_executor') as setup,
+                          patch.object(self.app, 'host_prerequisites') as prepare, redirect_stderr(io.StringIO()) as error):
+                        observed = self.prepare_cli(*arguments)
+                    write.assert_not_called()
+                    setup.assert_not_called()
+                    prepare.assert_not_called()
+                    if version == 'matching':
+                        self.assertEqual(observed, (0, reused))
+                        self.assertEqual(error.getvalue(), '')
+                    else:
+                        self.assertEqual(observed, (2, None))
+                        self.assertEqual(error.getvalue(),
+                                         'Maintenance installation blocked; inspect protected evidence locally\n')
+                    self.assertEqual(intent_path.exists(), completed_intent)
+                    self.assertEqual(self.app.path(ready_path).read_bytes(), ready_bytes)
+
     def test_first_native_prepare_and_retry_after_rejected_old_prefix(self):
         install(self, self.app.root)
         runner, calls = g.Commands(), []
@@ -390,6 +441,20 @@ class MaintenanceImportTests(unittest.TestCase):
 
     def test_preflight_uses_signed_scope_before_any_oci_effect(self):
         self.prepare()
+        # A newer signed release still uses the verified original host preparation.
+        desired_path = g.STATE + '/desired.json'
+        prepared_path = g.STATE + '/prepared'
+        ready_path = g.STATE + '/host-ready.json'
+        _, desired = self.app.read_config_record(desired_path)
+        _, ready = self.app.read_config_record(ready_path)
+        prior_context = '7' * 64
+        prior_bootstrap = '8' * 64
+        saved_desired = g.image_inputs_bytes({**desired, 'gptbox_context_sha256': prior_context,
+                                             'bootstrap_sha256': prior_bootstrap})
+        saved_ready = g.image_inputs_bytes({**ready, 'source_sha': '7' * 40, 'context_sha256': prior_context,
+                                           'bootstrap_sha256': prior_bootstrap, 'desired_sha256': g.sha(saved_desired)})
+        for path, data in ((desired_path, saved_desired), (prepared_path, saved_desired), (ready_path, saved_ready)):
+            self.app.atomic(path, data.decode(), expected=self.app.text(path))
         self.setup_release()
         status, result = self.verify('preflight')
         self.assertEqual(status, 0)
