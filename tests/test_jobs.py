@@ -3,11 +3,14 @@ import json
 import os
 import pathlib
 import sqlite3
+import stat
 import time
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
@@ -132,6 +135,69 @@ class DurableJobsTests(unittest.TestCase):
         final = self.cli('status', request['request_id'])
         self.assertEqual(final['result']['status'], 'pass')
         self.assertEqual(len([e for e in self.cli('events') if e['event'] == 'execution-reserved']), 1)
+
+    def test_ledger_open_tolerates_an_owned_journal_unlinked_during_stat(self):
+        artifact, _, request = self.prepared(message='ready')
+        journal = self.state / 'ledger.sqlite3-journal'
+        descriptor = os.open(journal, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        self.addCleanup(os.close, descriptor)
+        actual_lstat, sampled = pathlib.Path.lstat, []
+
+        def lstat(path):
+            if path == journal:
+                sampled.append(path)
+                if len(sampled) == 1:
+                    journal.unlink()
+                    detached = os.fstat(descriptor)
+                    self.assertEqual(detached.st_nlink, 0)
+                    return detached
+            return actual_lstat(path)
+
+        with patch.object(pathlib.Path, 'lstat', lstat):
+            ledger = protocol.Ledger(self.state)
+            try:
+                self.assertEqual(ledger.db.execute('PRAGMA journal_mode').fetchone()[0], 'delete')
+                self.assertEqual(ledger.db.execute('PRAGMA synchronous').fetchone()[0], 2)
+            finally:
+                ledger.close()
+        self.assertEqual(sampled, [journal, journal])
+        result = self.cli('execute-local', request['request_id'], '--artifact', artifact)
+        self.assertEqual(result['status'], 'pass')
+        self.assertEqual(self.cli('status', request['request_id'])['result'], result)
+        self.assertEqual(sum(row['event'] == 'execution-reserved' for row in self.cli('events')), 1)
+
+    def test_optional_sidecar_requires_private_replacement_after_one_detached_sample(self):
+        def inode(links, mode=stat.S_IFREG | 0o600, uid=os.getuid()):
+            return SimpleNamespace(st_nlink=links, st_mode=mode, st_uid=uid)
+
+        detached = inode(0)
+        for samples, accepted in (
+                ([FileNotFoundError()], True),
+                ([detached, FileNotFoundError()], True),
+                ([detached, inode(1)], True),
+                ([detached, detached], False),
+                ([detached, inode(2)], False),
+                ([detached, inode(1, stat.S_IFLNK | 0o777)], False),
+                ([detached, inode(1, stat.S_IFREG | 0o644)], False),
+                ([detached, inode(1, uid=os.getuid() + 1)], False),
+                ([inode(0, stat.S_IFREG | 0o644)], False),
+        ):
+            with self.subTest(samples=samples), patch.object(pathlib.Path, 'lstat', side_effect=samples) as inspect:
+                if accepted:
+                    protocol._private_sidecar(self.state / 'ledger.sqlite3-journal')
+                else:
+                    with self.assertRaisesRegex(ValueError, 'ledger files must be private'):
+                        protocol._private_sidecar(self.state / 'ledger.sqlite3-journal')
+                self.assertEqual(inspect.call_count, len(samples))
+        for sample, refusal in ((FileNotFoundError(), FileNotFoundError), (detached, ValueError)):
+            with (patch.object(pathlib.Path, 'lstat', side_effect=[sample]) as inspect,
+                  self.assertRaises(refusal)):
+                protocol.private_file(self.state / 'ledger.sqlite3')
+            inspect.assert_called_once()
+        with (patch.object(pathlib.Path, 'lstat', side_effect=PermissionError) as inspect,
+              self.assertRaises(PermissionError)):
+            protocol._private_sidecar(self.state / 'ledger.sqlite3-journal')
+        inspect.assert_called_once()
 
     def test_collision_unknown_version_and_unknown_fields_have_no_effect(self):
         artifact, cp, request = self.prepared()

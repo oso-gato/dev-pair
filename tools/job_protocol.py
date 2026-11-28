@@ -382,11 +382,30 @@ def envelope(kind, **values):
     return validate(dict(version=VERSION, kind=kind, **values), kind)
 
 
-def private_file(path):
-    info = path.lstat()
-    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
-            info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600,
+def _private_file_mode(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+            and stat.S_IMODE(info.st_mode) == 0o600)
+
+
+def _check_private_file(info):
+    require(_private_file_mode(info) and info.st_nlink == 1,
             'ledger files must be private regular files owned by controller')
+
+
+def private_file(path):
+    _check_private_file(path.lstat())
+
+
+def _private_sidecar(path):
+    try:
+        info = path.lstat()
+        if info.st_nlink == 0 and _private_file_mode(info):
+            # SQLite can unlink the journal after lookup but before lstat
+            # samples the inode. Check the current name once more.
+            info = path.lstat()
+    except FileNotFoundError:
+        return
+    _check_private_file(info)
 
 
 class Ledger:
@@ -429,10 +448,9 @@ class Ledger:
             pass
         else:
             os.close(fd)
-        for name in ('ledger.sqlite3', 'ledger.sqlite3-journal', 'ledger.sqlite3-wal', 'ledger.sqlite3-shm'):
-            path = self.root / name
-            if path.exists() or path.is_symlink():
-                private_file(path)
+        private_file(self.path)
+        for suffix in ('-journal', '-wal', '-shm'):
+            _private_sidecar(self.path.with_name(self.path.name + suffix))
         self.db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA synchronous=FULL')
