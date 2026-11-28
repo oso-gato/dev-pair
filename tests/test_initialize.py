@@ -398,18 +398,27 @@ class InitializeTests(unittest.TestCase):
                     break
                 time.sleep(.01)
         ''')
-        for runner, native in ((b.Commands, False), (b.Commands, True), (g.ProbeCommands, True)):
-            marker = Path(self.tmp.name) / ('escaped-after-exit-' + runner.__name__ + str(native))
+        cases = ((b.Commands, False, False), (b.Commands, True, False), (g.ProbeCommands, True, False),
+                 (b.Commands, True, True), (g.ProbeCommands, True, True))
+        for runner, native, real_relay in cases:
+            marker = Path(self.tmp.name) / f'escaped-after-exit-{runner.__name__}-{native}-{real_relay}'
             ready = marker.with_suffix('.ready')
             processes = []
             def spawned(args, **kwargs):
                 if native:
                     if args[0] != '/usr/bin/systemd-run':
                         return manager(original, [])(args, **kwargs)
-                    # Exercise manager exit with the descendant still holding
-                    # the real native FIFOs. The relay's own timeout is separate.
                     boundary = args.index('-I')
-                    process = launch_payload(original, args[:boundary], kwargs, args[args.index('--', boundary) + 1:])
+                    payload = args[args.index('--', boundary) + 1:]
+                    if real_relay:
+                        # Give the real relay its own deadline so the controller
+                        # can observe its actual status with cleanup time left.
+                        argv = list(args)
+                        deadline = argv.index('--deadline', boundary) + 1
+                        argv[deadline] = str(min(float(argv[deadline]), time.monotonic() + 1))
+                        process = launch_payload(original, argv, kwargs, payload)
+                    else:
+                        process = launch_payload(original, args[:boundary], kwargs, payload)
                 else:
                     process = original(args, **kwargs)
                 processes.append(process)
@@ -423,7 +432,8 @@ class InitializeTests(unittest.TestCase):
                 with patch.object(b.subprocess, 'Popen', side_effect=spawned), \
                         patch.object(run, 'reconcile_native') as reconcile:
                     with self.assertRaisesRegex(b.Blocked, 'deadline|timed out'):
-                        run(*prefix, sys.executable, '-c', script, str(marker), str(250 if native else 0), timeout=2)
+                        simulated_status = 250 if native and not real_relay else 0
+                        run(*prefix, sys.executable, '-c', script, str(marker), str(simulated_status), timeout=3 if real_relay else 2)
                     self.assertEqual(len(processes), 1, 'fixture timed out before its launcher started')
                     self.assertTrue(ready.is_file(), 'launcher exited before the blocked descendant acknowledged readiness')
                     self.assertEqual(processes[0].poll(), 250 if native else 0)
@@ -432,7 +442,7 @@ class InitializeTests(unittest.TestCase):
                         self.assertIn('--unit=' + NATIVE_UNIT, reconcile.call_args.args[0])
                         ceiling = float(next(v.rsplit('=', 1)[1].removesuffix('s') for v in reconcile.call_args.args[0] if v.startswith('--property=RuntimeMaxSec=')))
                         self.assertGreater(ceiling, 0)
-                        self.assertLessEqual(ceiling, 2)
+                        self.assertLessEqual(ceiling, 3 if real_relay else 2)
                 pid, started = ready.read_text().split()
                 reap_end = time.monotonic() + 1
                 while (observed := child_state(pid)) is not None and observed[1] == started and observed[0] not in ('Z', 'X'):
