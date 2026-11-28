@@ -827,6 +827,43 @@ class MaintenanceHostAdmissionTests(unittest.TestCase):
                 2, '', 'Maintenance installation blocked; inspect protected evidence locally\n'))
             lock.assert_not_called()
 
+    def test_apply_reports_typed_physical_reserve_refusals_without_private_values(self):
+        import devbox
+
+        info = self.app.path('/proc/self/mountinfo')
+        info.parent.mkdir(parents=True)
+        info.write_text('synthetic fixture only\n')
+        floor = devbox.HOST_BYTE_RESERVE
+        inodes = devbox.HOST_INODE_RESERVE
+        space = devbox.managed_backing.ParentSpace
+        failures = (
+            (space('btrfs', floor - 1, None, 0, 16384), 'physical-byte-reserve'),
+            (space('btrfs', floor, None, 2 * inodes * 16384 - 1, 16384), 'physical-btrfs-metadata-reserve'),
+            (space('ext4', floor, inodes - 1), 'physical-inode-reserve'),
+            (space('xfs', floor, inodes - 1), 'physical-inode-reserve'),
+            (None, 'physical-capacity'),
+        )
+        with ExitStack() as stack:
+            for method in ('preflight', 'context_inputs', 'protect_host_sources', 'protected', 'inputs'):
+                stack.enter_context(patch.object(self.app, method))
+            lock = stack.enter_context(patch.object(self.app, 'lock'))
+            args = ['--bootstrap-source', '192.0.2.33/32', '--apply']
+            for observed, detail in failures:
+                with self.subTest(detail=detail):
+                    def reject(_mountinfo, *, report_stage):
+                        report_stage('physical-capacity')
+                        if observed is None:
+                            raise devbox.db.Blocked('private fixture counter')
+                        observed.check(floor, inodes, devbox.db.Blocked, 'private fixture counter',
+                                       report_refusal=report_stage)
+
+                    with patch.object(devbox, 'managed_storage', side_effect=reject):
+                        self.assertEqual(self.run_cli(args), (
+                            2, '', f'Maintenance host preparation blocked at managed-storage/{detail} (rejected)\n'))
+                        self.assertEqual(self.run_cli(args, uid=1000), (
+                            2, '', 'Maintenance installation blocked; inspect protected evidence locally\n'))
+            lock.assert_not_called()
+
     def test_final_public_helper_check_is_reported_as_executing_source(self):
         upstream = self.root / 'upstream'
         upstream.mkdir()

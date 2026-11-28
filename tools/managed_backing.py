@@ -45,14 +45,21 @@ class ParentSpace:
         # Budget two allocated metadata nodes per requested recovery inode.
         return 2 * requested_inodes * self.nodesize
 
-    def check(self, required_bytes, required_inodes, error, message):
+    def check(self, required_bytes, required_inodes, error, message, *, report_refusal=None):
         if self.available_bytes < required_bytes:
-            raise error(message)
-        if self.kind == 'btrfs':
-            if self.metadata_bytes < self.metadata_needed(required_inodes):
-                raise error(message + ' (Btrfs metadata reserve is too low)')
+            reason = 'physical-byte-reserve'
+        elif self.kind == 'btrfs':
+            if self.metadata_bytes >= self.metadata_needed(required_inodes):
+                return
+            reason = 'physical-btrfs-metadata-reserve'
+            message += ' (Btrfs metadata reserve is too low)'
         elif self.available_inodes < required_inodes:
-            raise error(message)
+            reason = 'physical-inode-reserve'
+        else:
+            return
+        if report_refusal is not None:
+            report_refusal(reason)
+        raise error(message)
 
     def display(self):
         if self.kind == 'btrfs':

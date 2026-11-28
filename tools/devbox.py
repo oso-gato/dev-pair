@@ -111,7 +111,8 @@ def managed_storage(mountinfo, *, for_recovery=False, report_stage=None):
             observe_stage('ext4-capacity')
             db.require(guest.f_favail > 0, 'managed ext4 byte or inode ceiling is unavailable')
             observe_stage('physical-capacity')
-            host.check(HOST_BYTE_RESERVE, HOST_INODE_RESERVE, db.Blocked, 'physical host byte and finite inode reserve required')
+            host.check(HOST_BYTE_RESERVE, HOST_INODE_RESERVE, db.Blocked,
+                       'physical host byte and finite inode reserve required', report_refusal=report_stage)
     return {'device': row[2], 'source': source, 'bytes': guest.f_blocks * guest.f_frsize,
             'backing_bytes': backing.st_size, 'backing_inode': backing.st_ino,
             'available_bytes': guest.f_bavail * guest.f_frsize, 'inodes': guest.f_files,
