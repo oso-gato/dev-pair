@@ -158,7 +158,7 @@ class DevelopmentSelectionTests(unittest.TestCase):
         payload = self.root / 'payload'
         payload.mkdir()
         shutil.copyfile(bundle, payload / 'development-inputs.tar.gz')
-        for name in ('public_inputs.py', 'fedora_oci.py'):
+        for name in ('public_inputs.py', 'fedora_oci.py', 'codex_toolset.py'):
             shutil.copyfile(Path(ci.__file__).parent / name, payload / name)
         (payload / 'manifest.json').write_bytes(ci.public.canonical(record))
         expected = {**identities(), 'scenario': 'development', 'run_nonce': 'f' * 32,
@@ -166,6 +166,7 @@ class DevelopmentSelectionTests(unittest.TestCase):
                     'standards_sha': record['standards_sha'], 'payload_sha256': record['payload']['sha256'],
                     'payload_bytes': record['payload']['bytes'], 'manifest_sha256': ci.file_hash(payload / 'manifest.json'),
                     'helper_sha256': ci.file_hash(payload / 'public_inputs.py'), 'fedora_helper_sha256': ci.file_hash(payload / 'fedora_oci.py'),
+                    'codex_toolset_helper_sha256': ci.file_hash(payload / 'codex_toolset.py'),
                     'codex_sha256': ci.public.CODEX_SHA, 'codex_source_sha': ci.public.CODEX_SOURCE}
         destination = self.root / 'extracted'
         self.assertEqual(guest.admit_inputs(payload, expected, destination), destination / 'dev-pair')

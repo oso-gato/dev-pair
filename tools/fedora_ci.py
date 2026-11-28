@@ -1101,13 +1101,19 @@ class Probe:
         fetch_args = [sys.executable, str(helper), 'fetch', '--fedora-cache', str(self.root/'signed-container-base'), '--output', str(cache)]
         tooling = None
         tooling_args = []
+        source_caches = []
         if self.release is not None:
             fetch_args.extend(self.release.input_cache())
             tooling, tooling_args = self.release.tooling, self.release.build_tooling()
+            if tooling is not None and tooling['schema'] == 2:
+                fetch_args.append('--reuse-artifacts')
+                source_caches = ['--fedora-cache', str(self.root / 'signed-container-base'),
+                                 '--codex-cache', str(self.release.tooling_cache)]
         self.bounded(fetch_args, PUBLIC_SECONDS, 'fixed public input download')
         try:
             output = self.bounded([sys.executable, str(helper), 'build', '--role', self.scenario, '--cache', str(cache),
-                                  '--distrobox-source', str(cache / 'distrobox'), '--output', str(handoff), *tooling_args], PUBLIC_SECONDS, 'strict public input verification/build')
+                                  '--distrobox-source', str(cache / 'distrobox'), '--output', str(handoff),
+                                  *tooling_args, *source_caches], PUBLIC_SECONDS, 'strict public input verification/build')
         finally:
             if (handoff / 'verification/receipt.json').exists():
                 verification = verification_evidence(handoff / 'verification', self.source, tooling)

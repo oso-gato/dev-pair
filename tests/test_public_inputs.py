@@ -156,6 +156,42 @@ class PublicInputsTests(unittest.TestCase):
         self.assertEqual(inputs.inventory(tree), inputs.inventory(self.root / 'extracted'))
         self.assertFalse((self.root / 'extracted/dev-pair/.git/hooks').exists())
 
+    def test_commissioned_fixed_predecessor_uses_only_staged_manifest_dependencies(self):
+        _, payload, manifest, _ = self.fixture_payload()
+        installer = json.loads((ROOT / 'runtime/commissioning/manifest.json').read_bytes())
+        installed = self.root / 'installed'
+        entry = installed / 'usr/libexec/dev-pair/tools/public_inputs.py'
+        for row in installer['files']:
+            if row['feature'] == 'base' and row['target'].startswith('/usr/libexec/dev-pair/tools/'):
+                path = installed / row['target'].lstrip('/')
+                path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / row['source'], path)
+                path.chmod(int(row['mode'], 8))
+        accepted = subprocess.run(
+            [sys.executable, '-IB', str(entry), 'extract', '--payload', str(payload),
+             '--manifest', str(manifest), '--expected-manifest-sha256', inputs.digest(manifest),
+             '--output', str(self.root / 'installed-predecessor')],
+            cwd=installed, env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'},
+            capture_output=True, check=True, timeout=10)
+        self.assertIn('transport integrity', json.loads(accepted.stdout)['verification'])
+
+    def test_paired_fetch_keeps_separate_owned_sources_without_a_second_public_cache(self):
+        fedora, codex, cache = (self.root / name for name in ('signed-fedora', 'signed-codex', 'public-cache'))
+        fedora.mkdir(mode=0o700)
+        codex.mkdir(mode=0o700)
+        (fedora / 'fedora-key').write_bytes(b'fedora')
+        (codex / 'codex.tar.gz').write_bytes(b'codex')
+        assets = {'fedora-key': ('https://invalid', 6, 'a' * 64), 'codex.tar.gz': ('https://invalid', 5, 'b' * 64)}
+        with (mock.patch.object(inputs, 'selected_tooling', return_value=(assets, '0.172.0', 'a' * 40, 'b' * 64, 32)),
+              mock.patch.object(inputs, 'command'),
+              mock.patch.object(inputs, 'snapshot') as snapshot):
+            inputs.fetch_within_limit(cache, fedora, codex_cache=codex, tooling={'schema': 2}, reuse_artifacts=True)
+            snapshot.assert_not_called()
+        self.assertEqual({path.name for path in cache.iterdir()}, {'home', 'distrobox'})
+        self.assertEqual((codex / 'codex.tar.gz').read_bytes(), b'codex')
+        with self.assertRaisesRegex(ValueError, 'cache roots overlap'):
+            inputs.separated_caches(cache, codex, codex, {'schema': 2})
+
     def test_paired_transport_binds_both_signatures_and_stock_catalog_without_turning_shape_into_qualification(self):
         tree, payload, manifest, record = self.fixture_payload()
         profile = inputs.codex_toolset

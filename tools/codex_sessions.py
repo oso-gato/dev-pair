@@ -39,7 +39,7 @@ sha = t.sha
 
 # Fixed immutable worker dependency closure, shared by snapshots and mounts.
 SESSION_MODULES=('codex_tools.py','session_helper.py','session_controller.py','job_protocol.py',
-    'ledger_recovery.py','startup_delivery.py','codex_state.py','public_inputs.py','fedora_oci.py')
+    'ledger_recovery.py','startup_delivery.py','codex_state.py','public_inputs.py','fedora_oci.py','codex_toolset.py')
 
 def session_sources():
     return (('worker.py',Path(__file__)),*((name,Path(__file__).with_name(name)) for name in SESSION_MODULES))

@@ -95,6 +95,7 @@
     {"source": "tools/provider_broker.py", "target": "/usr/libexec/dev-pair/tools/provider_broker.py", "mode": "0644", "feature": "base"},
     {"source": "tools/provider_transition.py", "target": "/usr/libexec/dev-pair/tools/provider_transition.py", "mode": "0644", "feature": "base"},
     {"source": "tools/public_inputs.py", "target": "/usr/libexec/dev-pair/tools/public_inputs.py", "mode": "0644", "feature": "base"},
+    {"source": "tools/codex_toolset.py", "target": "/usr/libexec/dev-pair/tools/codex_toolset.py", "mode": "0644", "feature": "base"},
     {"source": "tools/release_setup.py", "target": "/usr/libexec/dev-pair/tools/release_setup.py", "mode": "0644", "feature": "base"},
     {"source": "tools/release_trust.py", "target": "/usr/libexec/dev-pair/tools/release_trust.py", "mode": "0644", "feature": "base"},
     {"source": "tools/renewal.py", "target": "/usr/libexec/dev-pair/tools/renewal.py", "mode": "0644", "feature": "base"},

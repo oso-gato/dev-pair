@@ -127,7 +127,8 @@ def execute(f, binary, operation, request_sha, channel, deadline):
         argv += ['--bind', str(f / source), dest]
     for path in (fixed, fixed.with_name('role_entry_stock.py'), fixed.with_name('test_provider_broker.py'),
                  Path(state.__file__), Path(tools.__file__), Path(runtime.__file__), Path(broker.__file__),
-                 Path(state.__file__).with_name('public_inputs.py'), Path(state.__file__).with_name('fedora_oci.py')):
+                 Path(state.__file__).with_name('public_inputs.py'), Path(state.__file__).with_name('fedora_oci.py'),
+                 Path(state.__file__).with_name('codex_toolset.py')):
         argv += ['--ro-bind', str(path), '/opt/' + path.name]
     argv += ['--remount-ro', '/', '--chdir', '/work/job', '--', '/usr/bin/python3', '-I', '/opt/role_job_stock.py',
              'setup', str(os.stat('/proc/self/ns/net').st_ino), operation, request_sha]

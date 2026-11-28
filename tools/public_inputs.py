@@ -248,6 +248,20 @@ def workspace_bytes(root):
     return total
 
 
+def separated_caches(cache, fedora_cache, codex_cache, tooling):
+    roots = tuple(pathlib.Path(path) for path in (cache, fedora_cache, codex_cache))
+    require(tooling is not None and tooling['schema'] == 2, 'separate source caches require signed paired tooling')
+    for root in roots:
+        require(root.is_absolute() and root.resolve() == root, 'public cache path is not canonical')
+        if root.exists():
+            info = root.lstat()
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022,
+                    'public cache directory is not controlled by the producer')
+    require(all(left != right and left not in right.parents and right not in left.parents
+                for index, left in enumerate(roots) for right in roots[index + 1:]), 'public cache roots overlap')
+    return roots
+
+
 def command(argv, work, *, timeout=120, network=False, input_file=None, output_file=None, file_limit=SOURCE_LIMIT, workspace_reserve=0):
     """Fixed-controller argv only; no shell, inherited credentials or loaders."""
     def limits():
@@ -341,18 +355,26 @@ class HTTPSOnly(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def fetch(output, fedora_cache=None, *, codex_cache=None, tooling=None):
+def fetch(output, fedora_cache=None, *, codex_cache=None, tooling=None, reuse_artifacts=False):
     with wall_limit(600):
-        return fetch_within_limit(output, fedora_cache, codex_cache=codex_cache, tooling=tooling)
+        return fetch_within_limit(output, fedora_cache, codex_cache=codex_cache, tooling=tooling, reuse_artifacts=reuse_artifacts)
 
 
-def fetch_within_limit(output, fedora_cache=None, *, codex_cache=None, tooling=None):
+def fetch_within_limit(output, fedora_cache=None, *, codex_cache=None, tooling=None, reuse_artifacts=False):
     require(tooling is None or codex_cache is not None, 'refresh requires the exact signed in-run public cache')
     artifacts, _, _, _, _ = selected_tooling(tooling)
+    if reuse_artifacts:
+        require(fedora_cache is not None and codex_cache is not None, 'both owned public source caches are required')
+        _, fedora_cache, codex_cache = separated_caches(output, fedora_cache, codex_cache, tooling)
     output = private_directory(output)
     try:
         opener = urllib.request.build_opener(HTTPSOnly())
         for name, (url, size, expected) in artifacts.items():
+            if reuse_artifacts:
+                root = fedora_cache if name in fedora_oci.ARTIFACTS else codex_cache
+                info = (root / name).lstat()
+                require(stat.S_ISREG(info.st_mode) and info.st_size == size, 'retained public artifact size differs before capture')
+                continue
             if fedora_cache is not None and name in fedora_oci.ARTIFACTS:
                 snapshot(pathlib.Path(fedora_cache)/name,output/name,size,expected)
                 continue
@@ -495,12 +517,12 @@ def write_payload(root, files, destination, limit=PAYLOAD_LIMIT):
                         archive.addfile(header, stream)
 
 
-def build(cache, distrobox, output, *, role='maintenance', tooling=None):
+def build(cache, distrobox, output, *, role='maintenance', tooling=None, fedora_cache=None, codex_cache=None):
     with wall_limit(600):
-        return build_within_limit(cache, distrobox, output, role=role, tooling=tooling)
+        return build_within_limit(cache, distrobox, output, role=role, tooling=tooling, fedora_cache=fedora_cache, codex_cache=codex_cache)
 
 
-def build_within_limit(cache, distrobox, output, *, role='maintenance', tooling=None):
+def build_within_limit(cache, distrobox, output, *, role='maintenance', tooling=None, fedora_cache=None, codex_cache=None):
     require(role in ROLES, 'unsupported public-input role')
     repo = pathlib.Path(__file__).resolve().parents[1]
     output = private_directory(output)
@@ -517,7 +539,13 @@ def build_within_limit(cache, distrobox, output, *, role='maintenance', tooling=
             paired = tooling is not None and tooling['schema'] == 2
             transport_version = 4 if paired else 3 if tooling is not None else 2
             payload_limit, expansion_limit = transport_limits(transport_version)
-            retained_cache = workspace_bytes(cache) if paired else 0
+            roots = (pathlib.Path(cache),)
+            if fedora_cache is not None or codex_cache is not None:
+                require(fedora_cache is not None and codex_cache is not None, 'both owned public source caches are required')
+                roots = separated_caches(cache, fedora_cache, codex_cache, tooling)
+            require(not paired or output not in roots and all(output not in root.parents and root not in output.parents for root in roots),
+                    'paired public input work and cache trees overlap')
+            retained_cache = sum(workspace_bytes(root) for root in roots) if paired else 0
             if paired:
                 require(command(git(repo, 'show', revision + ':tools/codex_toolset.py'), work)[0] == pathlib.Path(codex_toolset.__file__).read_bytes(),
                         'executing signed toolset helper differs from exact public HEAD')
@@ -528,7 +556,8 @@ def build_within_limit(cache, distrobox, output, *, role='maintenance', tooling=
                 require(retained_cache + sum(item[1] for item in artifacts.values()) + codex_bytes + 4 * MIB <= WORK_LIMIT,
                         'paired source capture exceeds the public input work limit')
             for name, (_, size, expected) in artifacts.items():
-                snapshot(pathlib.Path(cache) / name, work / name, size, expected)
+                root = roots[0] if len(roots) == 1 else roots[1] if name in fedora_oci.ARTIFACTS else roots[2]
+                snapshot(root / name, work / name, size, expected)
             binary = work / 'codex'
             extract_codex(work / 'codex.tar.gz', binary, tooling)
             (work / 'cosign').chmod(0o500)
@@ -817,10 +846,13 @@ def main():
     fetch_parser.add_argument('--fedora-cache', type=pathlib.Path)
     fetch_parser.add_argument('--codex-cache', type=pathlib.Path)
     fetch_parser.add_argument('--refresh-tooling', type=pathlib.Path)
+    fetch_parser.add_argument('--reuse-artifacts', action='store_true')
     fetch_parser.add_argument('--output', required=True, type=pathlib.Path)
     build_parser = sub.add_parser('build')
     build_parser.add_argument('--cache', required=True, type=pathlib.Path)
     build_parser.add_argument('--refresh-tooling', type=pathlib.Path)
+    build_parser.add_argument('--fedora-cache', type=pathlib.Path)
+    build_parser.add_argument('--codex-cache', type=pathlib.Path)
     build_parser.add_argument('--distrobox-source', required=True, type=pathlib.Path)
     build_parser.add_argument('--output', required=True, type=pathlib.Path)
     build_parser.add_argument('--role', choices=ROLES, default='maintenance')
@@ -833,9 +865,10 @@ def main():
     args = parser.parse_args()
     tooling = read_tooling(args.refresh_tooling) if getattr(args, 'refresh_tooling', None) else None
     if args.command == 'fetch':
-        result = fetch(args.output, args.fedora_cache, codex_cache=args.codex_cache, tooling=tooling)
+        result = fetch(args.output, args.fedora_cache, codex_cache=args.codex_cache, tooling=tooling, reuse_artifacts=args.reuse_artifacts)
     elif args.command == 'build':
-        result = build(args.cache, args.distrobox_source, args.output, role=args.role, tooling=tooling)
+        result = build(args.cache, args.distrobox_source, args.output, role=args.role, tooling=tooling,
+                       fedora_cache=args.fedora_cache, codex_cache=args.codex_cache)
     else:
         result = extract(args.payload, args.manifest, args.expected_manifest_sha256, args.output, role=args.role)
     print(json.dumps(result, sort_keys=True))
