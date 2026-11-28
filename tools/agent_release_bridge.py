@@ -24,7 +24,7 @@ TOKYO = timezone(timedelta(hours=9))
 OBSERVATION_SECONDS = 300
 NIGHT_LENGTH = timedelta(hours=5, minutes=15, seconds=30)
 NIGHT_TERMINAL = {'publisher-failed', 'missed-publication', 'missed-observation', 'publication-expired',
-                  'observation-unavailable', 'queued', 'no-new-image', 'rejected', 'tooling-profile-deferred'}
+                  'observation-unavailable', 'queued', 'no-new-image', 'rejected', 'proposal-only'}
 TOOL_FIELDS = ('codex_version', 'codex_source_sha', 'codex_sha256', 'codex_toolset_sha256')
 BINDING_FIELDS = {'schema', 'release_sha256', 'platform_sha256', 'base_platform_sha256',
                   'site_config_sha256', 'plan_sha256', 'intake_sha256'}
@@ -294,7 +294,7 @@ class Site:
         f.checked_run(f.read_api(f'actions/runs/{run}', end), source, run, True)
         inventory = f.read_api(f'actions/runs/{run}/artifacts?per_page=100', end)
         if reviewed_proposal(f, inventory, source, run, end):
-            return Publication('tooling-profile-deferred', run, source)
+            return Publication('proposal-only', run, source)
         artifacts = f.artifacts(inventory, source, True)
         with self.discovery_directory() as stage:
             name = f.release.artifact_name('subjects', source)
@@ -323,9 +323,8 @@ class Site:
                         'retained_codex_version': index['components']['maintenance-agent']['codex_version']}
             if 'platform_sha256' in result:
                 observed['candidate_platform_sha256'] = result['platform_sha256']
-            if result['status'] == 'tooling-profile-deferred':
+            if result['status'] == 'proposal-only':
                 observed['proposal_source_sha'] = result['proposal_source_sha']
-                observed['proposal_profile'] = result['proposal_profile']
             if prior != observed:
                 self.renewal.replace_json(self.nightly_status, observed)
             return result
@@ -479,8 +478,8 @@ class Site:
                 return {'status': 'awaiting-publication'}
             if isinstance(candidate, Publication):
                 result = {'status': candidate.status} if candidate.run is None else {'status': candidate.status, 'run': candidate.run}
-                if candidate.status == 'tooling-profile-deferred':
-                    result.update(proposal_source_sha=candidate.source, proposal_profile='single-executable')
+                if candidate.status == 'proposal-only':
+                    result['proposal_source_sha'] = candidate.source
                 return result
             if not eligible(candidate, binding, previous):
                 return {'status': 'no-new-image', 'run': candidate.run}

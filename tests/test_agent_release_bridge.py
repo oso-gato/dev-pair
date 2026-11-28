@@ -174,11 +174,11 @@ class AgentBridgeTests(unittest.TestCase):
                                           artifacts=intake.artifacts, checked_run=intake.checked_run,
                                           fetch_artifact=download, read_api=api)
             result = site.nightly(now)
-            self.assertEqual(result, {'status': 'tooling-profile-deferred', 'run': 42,
-                                      'proposal_source_sha': SOURCE, 'proposal_profile': 'single-executable'})
+            self.assertEqual(result, {'status': 'proposal-only', 'run': 42, 'proposal_source_sha': SOURCE})
             retained = site.nightly(timestamp(28, 1))
             self.assertEqual(retained['retained_codex_version'], '0.169.0')
-            self.assertEqual(retained['status'], 'tooling-profile-deferred')
+            self.assertEqual(retained['status'], 'proposal-only')
+            self.assertNotIn('proposal_profile', retained)
             self.assertFalse(site.offer.exists())
             self.assertEqual(site.trace, [])
             download.assert_not_called()
