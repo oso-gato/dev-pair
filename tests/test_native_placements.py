@@ -251,8 +251,8 @@ class TestKernelOwnership(unittest.TestCase):
             for samples, actions, for_recovery, refusal, last_stage in (
                 ([low, fresh], ['sample', 'backing', 'sample'], False, None, 'physical-capacity'),
                 ([fresh, low], ['sample', 'backing', 'sample'],
-                 False, 'metadata reserve', 'physical-capacity'),
-                ([fresh, low_bytes], ['sample', 'backing', 'sample'], False, 'physical host byte', 'physical-capacity'),
+                 False, 'metadata reserve', 'physical-btrfs-metadata-reserve'),
+                ([fresh, low_bytes], ['sample', 'backing', 'sample'], False, 'physical host byte', 'physical-byte-reserve'),
                 ([low], ['sample', 'backing'], True, None, 'physical-btrfs-backing'),
             ):
                 with self.subTest(samples=samples, for_recovery=for_recovery):

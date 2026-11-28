@@ -47,7 +47,8 @@ MAINTENANCE_ADMISSION_STAGES = frozenset(('bootstrap-access', 'provider-ssh', 'e
 MAINTENANCE_SOURCE_STAGES = frozenset(('context-source', 'executing-source', 'upstream-head-and-bytes'))
 MAINTENANCE_STORAGE_STAGES = frozenset(('mountinfo', 'mount', 'mountpoint', 'loop-backing', 'ext4-capacity',
                                        'physical-observation', 'physical-btrfs-backing', 'physical-btrfs-resample',
-                                       'physical-capacity'))
+                                       'physical-capacity', 'physical-byte-reserve', 'physical-btrfs-metadata-reserve',
+                                       'physical-inode-reserve'))
 PLATFORM_RELEASES = '/var/lib/dev-pair/platform-releases'
 IMPORTED_KIND = 'maintenance-imported-release-admission'
 ENTER_SHA256 = '75359e1965dcb9897a221db7818be098138154ee11c2eb2de34989a37c4b8bb8'
