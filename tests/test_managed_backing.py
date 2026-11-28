@@ -1,5 +1,6 @@
 """Physical host recovery headroom and Btrfs reserved loop backing."""
 from pathlib import Path
+import os
 import struct
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -83,21 +84,80 @@ class BackingTests(unittest.TestCase):
             leaf = Path(parent) / 'managed.ext4'
             leaf.write_bytes(b'backing')
             node = leaf.stat()
+            fd = backing.open_backing(leaf)
+            self.addCleanup(os.close, fd)
             with (patch.object(backing, 'mount_id', return_value=14),
                   patch.object(backing, 'filesystem_type', return_value='btrfs') as filesystem,
                   patch.object(backing, 'verify_btrfs') as verify,
                   patch.object(backing, 'btrfs_identity', return_value={'inode_generation': 1})):
                 for expected in ((node.st_dev + 1, 14), (node.st_dev, 15)):
                     with self.assertRaisesRegex(RuntimeError, 'filesystem changed'):
-                        backing.verify_backing(leaf, node, RuntimeError, parent_mount=expected)
+                        backing.verify_backing_fd(fd, node, RuntimeError, parent_mount=expected)
                 filesystem.return_value = 'ext4'
                 with self.assertRaisesRegex(RuntimeError, 'filesystem changed'):
-                    backing.verify_backing(leaf, node, RuntimeError, parent_mount=(node.st_dev, 14))
+                    backing.verify_backing_fd(fd, node, RuntimeError, parent_mount=(node.st_dev, 14))
                 verify.assert_not_called()
                 filesystem.return_value = 'btrfs'
-                self.assertEqual(backing.verify_backing(leaf, node, RuntimeError, parent_mount=(node.st_dev, 14)),
+                self.assertEqual(backing.verify_backing_fd(fd, node, RuntimeError, parent_mount=(node.st_dev, 14)),
                                  {'inode_generation': 1})
                 verify.assert_called_once()
+
+    def test_fresh_admission_holds_backing_and_parent_until_after_capacity_decision(self):
+        with TemporaryDirectory() as scratch:
+            for scenario in ('steady', 'backing-replaced', 'parent-replaced', 'mount-changed'):
+                with self.subTest(scenario=scenario):
+                    parent = Path(scratch) / scenario
+                    parent.mkdir()
+                    path, replacement = (parent / name for name in ('managed.ext4', 'replacement.ext4'))
+                    for leaf in (path, replacement):
+                        leaf.write_bytes(b'x' * 4096)
+                    node, parent_node = path.stat(), parent.stat()
+                    fd = backing.root_fd(parent)
+                    try:
+                        mount = (parent_node.st_dev, backing.mount_id(fd))
+                    finally:
+                        os.close(fd)
+                    initial = backing.ParentSpace('btrfs', 8 * 1024 ** 3, None, 0, 16384, mount)
+                    current_mount = (mount[0], mount[1] + 1) if scenario == 'mount-changed' else mount
+                    current = backing.ParentSpace('btrfs', initial.available_bytes, None, 128 * backing.MIB, 16384,
+                                                  current_mount)
+                    observations, stages = {}, []
+
+                    def verify(backing_fd, original, _error, *, parent_mount):
+                        self.assertEqual(os.fstat(backing_fd).st_ino, original.st_ino)
+                        self.assertEqual(parent_mount, mount)
+                        observations['backing_fd'] = backing_fd
+
+                    def sample(parent_fd, _error):
+                        self.assertEqual(os.fstat(parent_fd).st_ino, parent_node.st_ino)
+                        self.assertEqual(os.fstat(observations['backing_fd']).st_ino, node.st_ino)
+                        observations['parent_fd'] = parent_fd
+                        if scenario == 'backing-replaced':
+                            os.replace(replacement, path)
+                        return current
+
+                    with (patch.object(backing, 'verify_backing_fd', side_effect=verify),
+                          patch.object(backing, 'observe_fd', side_effect=sample),
+                          patch.object(backing.subprocess, 'run') as flush):
+                        def check():
+                            with backing.admission_space(path, node, parent_node, initial, RuntimeError, stages.append) as space:
+                                self.assertEqual(os.fstat(observations['parent_fd']).st_ino, parent_node.st_ino)
+                                self.assertEqual(os.fstat(observations['backing_fd']).st_ino, node.st_ino)
+                                space.check(initial.available_bytes, 4096, RuntimeError, 'required reserve')
+                                if scenario == 'parent-replaced':
+                                    parent.rename(parent.with_suffix('.retired'))
+                                    parent.mkdir()
+
+                        if scenario == 'steady':
+                            check()
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, 'changed'):
+                                check()
+                        flush.assert_not_called()
+                        self.assertEqual(stages[-1], 'physical-btrfs-resample')
+                        for verified_fd in observations.values():
+                            with self.assertRaises(OSError):
+                                os.fstat(verified_fd)
 
     def test_provisioning_rechecks_once_after_settling_transient_reservations(self):
         pending = backing.ParentSpace('btrfs', 28 * 1024 * backing.MIB, None, 0, 16384)

@@ -99,23 +99,19 @@ def managed_storage(mountinfo, *, for_recovery=False, report_stage=None):
     observe_stage('physical-observation')
     parent = MANAGED_BACKING.parent
     host = managed_backing.observe(parent, db.Blocked)
-    protected_btrfs = host.kind == 'btrfs' and os.geteuid() == 0
-    if protected_btrfs:
-        observe_stage('physical-btrfs-backing')
-        expected = host.mount if not for_recovery else None
-        db.require(for_recovery or expected is not None and expected[0] == backing.st_dev,
-                   'protected Btrfs backing filesystem changed')
-        managed_backing.verify_backing(MANAGED_BACKING, backing, db.Blocked, parent_mount=expected)
-    if not for_recovery:
-        observe_stage('ext4-capacity')
-        db.require(guest.f_favail > 0, 'managed ext4 byte or inode ceiling is unavailable')
-        if protected_btrfs:
-            # The synchronous backing check can change physical free space.
-            observe_stage('physical-btrfs-resample')
-            host = managed_backing.provisioning_space(parent, db.Blocked, HOST_INODE_RESERVE,
-                                                      minimum_bytes=HOST_BYTE_RESERVE, parent_mount=expected)
-        observe_stage('physical-capacity')
-        host.check(HOST_BYTE_RESERVE, HOST_INODE_RESERVE, db.Blocked, 'physical host byte and finite inode reserve required')
+    with ExitStack() as held:
+        if host.kind == 'btrfs' and os.geteuid() == 0:
+            observe_stage('physical-btrfs-backing')
+            if for_recovery:
+                managed_backing.verify_backing(MANAGED_BACKING, backing, db.Blocked)
+            else:
+                host = held.enter_context(managed_backing.admission_space(
+                    MANAGED_BACKING, backing, host_node, host, db.Blocked, observe_stage))
+        if not for_recovery:
+            observe_stage('ext4-capacity')
+            db.require(guest.f_favail > 0, 'managed ext4 byte or inode ceiling is unavailable')
+            observe_stage('physical-capacity')
+            host.check(HOST_BYTE_RESERVE, HOST_INODE_RESERVE, db.Blocked, 'physical host byte and finite inode reserve required')
     return {'device': row[2], 'source': source, 'bytes': guest.f_blocks * guest.f_frsize,
             'backing_bytes': backing.st_size, 'backing_inode': backing.st_ino,
             'available_bytes': guest.f_bavail * guest.f_frsize, 'inodes': guest.f_files,
