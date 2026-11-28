@@ -17,8 +17,10 @@ Codex tag matching the repository's signed input pins. The workflow accepts the
 fixed 0.169.0 baseline when it is the official stable release. For the reviewed
 0.172.0 pair, it verifies both official executables and their respective Sigstore
 bundles, then stages a one-day `full-tooling-<source>` cache shared by the two
-role builders and checked again by the publisher. A different official stable
-release holds full publication pending a reviewed tooling baseline.
+role builders, which reverify the inputs. The publisher checks the canonical
+`tooling.json` against the reviewed selection and latest stable release,
+then validates both role parts. A different official stable release holds
+full publication pending a reviewed tooling baseline.
 
 Only the publication job receives GitHub attestation permissions. It attests the
 exact `platform.json` schema 2 file after verifying the four build outputs. The
@@ -64,7 +66,8 @@ validation. The guest work allowance is 1,800 seconds and the VM has a
 2,400-second ceiling. The controller verifies the archive and completes its
 owned teardown before the Actions upload step can run. A paired role part also
 binds an offline fresh turn and a resumed turn to the sealed image, source and
-publishing run. The check exercises the signed companion and standard Responses
+publishing run. An isolated runner sandbox uses the exported image's verified
+tooling and role runtime to exercise the signed companion and standard Responses
 through the actual broker using a local synthetic upstream. The destination
 still requires its own signed observations and funded continuity checks.
 

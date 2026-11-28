@@ -6,11 +6,12 @@ workflow verifies the official latest stable release tag, source commit, and
 each selected executable and its Sigstore bundle. Each role builder verifies
 the selected bytes and signatures again. Its authenticated native Fedora guest
 binds the tooling to that role’s exact reviewed checkout and input context.
-For paired tooling, both candidate images must complete a fresh turn and saved
-session resume with the signed companion on the standard Responses path in the
-offline qualification. The hosted publisher attests the resulting canonical
-portable agent index. The full build workflow has its own reviewed baseline
-and allocation. [Protected platform publication](platform-release.md)
+For paired tooling, the offline qualification runs each exported image's
+verified tooling and role runtime in an isolated runner sandbox. It exercises
+a fresh turn and saved session resume with the signed companion and the
+standard Responses broker path against a local synthetic upstream. The hosted
+publisher attests the resulting canonical portable agent index. The full build
+workflow has its own reviewed baseline and allocation. [Protected platform publication](platform-release.md)
 
 A schema 3 agent index fixes the retained full platform base and leaves the site
 predecessor empty. The protected destination supplies the exact active local
