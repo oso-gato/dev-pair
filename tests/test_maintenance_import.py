@@ -584,6 +584,65 @@ class MaintenanceImportTests(unittest.TestCase):
         self.protocol.portable_index.assert_called_once()
         self.publisher.publication_evidence.assert_called_once()
 
+    def test_prepared_assembly_maps_only_managed_storage_refusal_to_cli_block(self):
+        import devbox
+
+        self.prepare()
+        mountinfo = self.app.path('/proc/self/mountinfo')
+        mountinfo.parent.mkdir(parents=True)
+        mountinfo.write_text('4 1 8:1 / / rw - ext4 /dev/fixture rw\n')
+        archive = self.app.path('/var/lib/dev-pair/cache.tar')
+        archive.write_bytes(b'owned fixture transport, must not be opened')
+        argv = ['gptbox.py', 'assemble-prepared-maintenance', '--apply', '--context', '/candidate',
+                '--expected-context-sha256', EXPECTED, '--distrobox-source', '/upstream', '--source-sha', SOURCE,
+                '--rpm-cache', str(archive), '--expected-rpm-cache-manifest-sha256', MANIFEST]
+        live_storage = g.Gptbox.maintenance_storage.__get__(self.app)
+
+        def check_block(stage=None):
+            with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(g.main(), 2)
+            self.assertEqual(output.getvalue(), '')
+            expected = 'gptbox operation blocked; no job/runtime admission; inspect protected evidence locally\n'
+            if stage:
+                expected += f'Maintenance assembly blocked at managed-storage/{stage} (rejected)\n'
+            self.assertEqual(error.getvalue(), expected)
+
+        with (patch.object(g, 'Gptbox', return_value=self.app), patch.object(sys, 'argv', argv),
+              patch.object(self.app, 'maintenance_storage', live_storage),
+              patch.object(self.app, '_assemble_locked') as construct):
+            check_block('mount')
+            floor = devbox.HOST_BYTE_RESERVE
+            inodes = devbox.HOST_INODE_RESERVE
+            space = devbox.managed_backing.ParentSpace
+            cases = (
+                (space('btrfs', floor - 1, None, 0, 16384), 'physical-byte-reserve'),
+                (space('btrfs', floor, None, 2 * inodes * 16384 - 1, 16384), 'physical-btrfs-metadata-reserve'),
+                (space('ext4', floor, inodes - 1), 'physical-inode-reserve'),
+            )
+            for observed, stage in cases:
+                with self.subTest(stage=stage):
+                    def rejected(_mountinfo, *, report_stage):
+                        report_stage('physical-capacity')
+                        observed.check(floor, inodes, devbox.db.Blocked, 'fixture private counters',
+                                       report_refusal=report_stage)
+
+                    with patch.object(devbox, 'managed_storage', side_effect=rejected) as measure:
+                        check_block(stage)
+                    measure.assert_called_once()
+
+            def unknown_stage(_mountinfo, *, report_stage):
+                report_stage('fixture-private-unlisted-stage')
+                raise devbox.db.Blocked('fixture private counters')
+
+            with patch.object(devbox, 'managed_storage', side_effect=unknown_stage):
+                check_block()
+            with patch.object(devbox, 'managed_storage', side_effect=RuntimeError('unexpected fixture failure')):
+                with self.assertRaisesRegex(RuntimeError, 'unexpected fixture failure'):
+                    g.main()
+        construct.assert_not_called()
+        self.assertFalse(self.app.path(self.app.target + '/rpm-cache.json').exists())
+        self.assertFalse(self.app.path(self.app.target + '/attempt.json').exists())
+
     def test_setup_preserves_conflicting_host_state_before_fetching_or_mutating(self):
         self.app.atomic(g.STATE + '/desired.json', '{"other":"protected"}\n')
         status, _ = self.prepare_cli('--bootstrap-source', '192.0.2.1/32', '--apply')

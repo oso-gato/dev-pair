@@ -122,6 +122,12 @@ class StaleBuilderMapping(Blocked):
     """Podman retained single-ID mappings for both builder namespaces."""
 
 
+class MaintenanceStorageRefusal(Blocked):
+    def __init__(self, error, stage):
+        super().__init__(str(error))
+        self.stage = stage
+
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -2057,19 +2063,27 @@ class Gptbox(Bootstrap):
         return ready
 
     def maintenance_storage(self):
-        from devbox import managed_storage
+        from devbox import db as devbox_controller, managed_storage
+
+        host_admission = getattr(self, 'maintenance_admission_stage', None) == 'managed-storage'
+        last_stage = None
 
         def observe(stage):
-            self.maintenance_storage_stage = stage
+            nonlocal last_stage
+            last_stage = stage
+            if host_admission:
+                self.maintenance_storage_stage = stage
 
-        report_stage = observe if getattr(self, 'maintenance_admission_stage', None) == 'managed-storage' else None
-        if report_stage is not None:
-            report_stage('mountinfo')
+        if host_admission:
+            observe('mountinfo')
         with self.path('/proc/self/mountinfo').open('rb') as stream:
             raw = stream.read(1024 * 1024 + 1)
         if not 0 < len(raw) <= 1024 * 1024:
             raise Blocked('maintenance managed storage mount inventory is unbounded')
-        return managed_storage(raw.decode(), report_stage=report_stage)['device']
+        try:
+            return managed_storage(raw.decode(), report_stage=observe)['device']
+        except devbox_controller.Blocked as error:
+            raise MaintenanceStorageRefusal(error, last_stage) from None
 
     def initialize(self, context, expected, upstream, revision, sources, password_file=None, apply=False, retry=False,
                    console_receipt=None):
@@ -2982,8 +2996,11 @@ def main():
         print('Keep the recovery console available and reboot the host when authorized. ' + action +
               ' Protected setup progress is retained.', file=sys.stderr)
         return 2
-    except (Blocked, OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError):
+    except (Blocked, OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError) as error:
         print('gptbox operation blocked; no job/runtime admission; inspect protected evidence locally', file=sys.stderr)
+        if (args.stage == 'assemble-prepared-maintenance' and args.apply and isinstance(error, MaintenanceStorageRefusal)
+                and error.stage in MAINTENANCE_STORAGE_STAGES):
+            print(f'Maintenance assembly blocked at managed-storage/{error.stage} (rejected)', file=sys.stderr)
         return 2
 
 if __name__ == '__main__':
