@@ -23,6 +23,27 @@ MANIFEST = 'c' * 64
 UUID = '01234567-89ab-4def-8101-23456789abcd'
 
 
+def projected_receipt(image, toolset, manifest, run):
+    def ident(label):
+        return stock.sha(label.encode())
+
+    def turn(action):
+        return {'action': action, 'session_uuid': UUID, 'events_sha256': ident(action+'events'),
+                'argv_sha256': ident(action+'argv'), 'result_sha256': ident(action+'result'),
+                'challenge_sha256': ident(action+'challenge'), 'loaded_companion': True, 'stock_standard': True,
+                'tools': [['custom', 'exec']], 'nested_tools': ['exec_command'],
+                'requests': [{'bytes': 60000 + i, 'sha256': ident(action+str(i))} for i in (1, 2)]}
+
+    bundle = {name: {'bytes': len(name), 'sha256': stock.sha(name.encode())} for name in stock.ARCHIVE_PATH}
+    bundle.update(codex=toolset['binary'], companion=toolset['companion'], catalog=toolset['catalog']['derived'])
+    measure = {'fixture': stock.FIXTURE, 'config_sha256': ident('config'), 'requirements_sha256': ident('requirements'),
+               'startup_sha256': ident('startup'), 'rollout_prefix_sha256': ident('old'), 'rollout_sha256': ident('new'),
+               'rollout_before': 4096, 'rollout_after': 8192, 'standard_responses': True, 'settled_requests': 4,
+               'turns': [turn('start'), turn('resume')]}
+    return {'schema': 1, 'kind': stock.FIXTURE, 'publisher_run': run, 'image': image, 'oci_manifest_sha256': manifest,
+            'toolset': toolset, 'member_digests': bundle, 'broker_sha256': ident('broker'), 'measure': measure}
+
+
 class StockQualificationTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -95,29 +116,9 @@ class StockQualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, 'duplicate protected OCI layer member'):
             self.layer(collector, [member, member])
 
-    def receipt(self):
-        def ident(label):
-            return stock.sha(label.encode())
-
-        def turn(action):
-            return {'action': action, 'session_uuid': UUID, 'events_sha256': ident(action+'events'),
-                    'argv_sha256': ident(action+'argv'), 'result_sha256': ident(action+'result'),
-                    'challenge_sha256': ident(action+'challenge'), 'loaded_companion': True, 'stock_standard': True,
-                    'tools': [['custom', 'exec']], 'nested_tools': ['exec_command'],
-                    'requests': [{'bytes': 60000 + i, 'sha256': ident(action+str(i))} for i in (1, 2)]}
-
-        bundle = {name: self.blob(name.encode()) for name in stock.ARCHIVE_PATH}
-        bundle.update(codex=self.toolset['binary'], companion=self.toolset['companion'], catalog=self.toolset['catalog']['derived'])
-        measure = {'fixture': stock.FIXTURE, 'config_sha256': ident('config'), 'requirements_sha256': ident('requirements'),
-                   'startup_sha256': ident('startup'), 'rollout_prefix_sha256': ident('old'), 'rollout_sha256': ident('new'),
-                   'rollout_before': 4096, 'rollout_after': 8192, 'standard_responses': True, 'settled_requests': 4,
-                   'turns': [turn('start'), turn('resume')]}
-        return {'schema': 1, 'kind': stock.FIXTURE, 'publisher_run': 77, 'image': self.image, 'oci_manifest_sha256': MANIFEST,
-                'toolset': self.toolset, 'member_digests': bundle, 'broker_sha256': ident('broker'), 'measure': measure}
-
     def test_paired_writer_and_reader_bind_receipt_to_run_image_and_complete_local_tool(self):
         tooling = release.tooling_row({'schema': 2, 'toolset': self.toolset})
-        receipt = self.receipt()
+        receipt = projected_receipt(self.image, self.toolset, MANIFEST, 77)
         with (mock.patch.object(release, 'publication_evidence'),
               mock.patch.object(release, 'image_archive', return_value=MANIFEST)):
             with self.assertRaisesRegex(Blocked, 'requires its protected stock'):

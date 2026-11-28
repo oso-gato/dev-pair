@@ -28,7 +28,7 @@ from platform_release_protocol import (
 )
 
 REPOSITORY = 'oso-gato/dev-pair'
-CODEX_VERSION = '0.169.0'
+CODEX_VERSION = public_inputs.CODEX_VERSION
 SOURCE = Path(__file__).resolve().parent.parent
 HOST_FILES = 256
 ASSEMBLY_SECONDS = 720

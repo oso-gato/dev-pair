@@ -163,14 +163,6 @@ def verify_signature(work, verifier, bundle, binary, tag, source, end):
     return hashlib.sha256(proof).hexdigest()
 
 
-def matches_pins(value):
-    wanted = {'archive': public.ARTIFACTS['codex.tar.gz'], 'bundle': public.ARTIFACTS['codex.sigstore']}
-    return (value['version'] == release.CODEX_VERSION and value['source_sha'] == public.CODEX_SOURCE and
-            value['binary'] == {'sha256': public.CODEX_SHA, 'bytes': public.CODEX_BYTES} and
-            all((value['assets'][name]['bytes'], value['assets'][name]['sha256']) == item[1:]
-                for name, item in wanted.items()))
-
-
 def resolve_paired(opener, row, tag, version, source, work, stage, approved_source, end, cache):
     profile = public.codex_toolset
     require(tuple(map(int, version.split('.'))) > tuple(map(int, release.CODEX_VERSION.split('.'))),
@@ -253,7 +245,7 @@ def resolve(output, approved_source, cache=None, *, seconds_limit=RESOLVER_SECON
                  'source_sha': source, 'tag': tag, 'version': version, 'release_id': row['id'],
                  'assets': {name: {key: info[key] for key in ('sha256', 'bytes')} for name, info in assets.items()},
                  'binary': {'sha256': digest, 'bytes': size}, 'verification_sha256': evidence}
-        exact = matches_pins(value)
+        exact = public.pinned_single_tooling(value)
         numeric = tuple(int(part) for part in version.split('.'))
         shipped = tuple(int(part) for part in release.CODEX_VERSION.split('.'))
         require(numeric > shipped or exact, 'official tooling is older than the pinned baseline or changed at its pinned version')

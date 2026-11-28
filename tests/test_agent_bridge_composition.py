@@ -257,6 +257,7 @@ class NightlyComposition(TestCase):
 
         def part(directory, role, source, end, tooling=None, *, run=None):
             raw, value = publish.readonly_json(directory / 'part.json')
+            publish.part_record(value, tooling, run)
             self.assertEqual(value['image']['source_sha'], source)
             self.assertEqual(value['image']['role'], role)
             return value, publish.digest(raw)
@@ -491,6 +492,10 @@ class NightlyComposition(TestCase):
             prior = first
             for (day, run_id, letter, version), event_name in zip(((26, 22, 'b', '2.0.0'), (27, 23, 'c', '3.0.0')), events):
                 source = letter * 40
+                profile = input_helper.codex_toolset
+                toolset = profile.qualified()
+                toolset.update(version=version, tag='rust-v' + version, source_sha=source, release_id=run_id,
+                               binary={'sha256': 'f' * 64, 'bytes': 32})
                 on_demand = event_name == 'workflow_dispatch'
                 run = scheduled.run_row(run_id, stamp(day, 19, 6), head_sha=source, event=event_name)
                 native['run'] = run
@@ -498,7 +503,7 @@ class NightlyComposition(TestCase):
                 self.assertEqual(controller.cycle(bridge.selection_window(stamp(day, 19), on_demand)),
                                  {'status': 'awaiting-publication'})
                 staged, input_directory = destination.stage(letter, agent=True, base=first, stable=version,
-                                                             local_prior=prior, run=run_id, native=True)
+                                                             local_prior=prior, run=run_id, native=True, toolset=toolset)
                 shutil.rmtree(input_directory)
                 interim = publish.readonly_json(store / staged / 'platform.json')[1]
                 claim = site.maintenance_claim(store / staged, interim)
@@ -510,11 +515,10 @@ class NightlyComposition(TestCase):
                 event = remote / 'event.json'
                 observed_event = {'ref': 'main', 'inputs': {}} if on_demand else {'schedule': '0 19 * * *'}
                 event.write_bytes(protocol.canonical(observed_event))
-                tooling = {'schema': 1, 'kind': 'dev-pair-verified-codex-pin-proposal', 'reviewed_source_sha': source,
-                           'source_sha': source, 'tag': 'rust-v' + version, 'version': version, 'release_id': run_id,
-                           'assets': {'archive': {'sha256': '9' * 64, 'bytes': 1}, 'bundle': {'sha256': '8' * 64, 'bytes': 1}},
-                           'binary': {'sha256': 'f' * 64, 'bytes': 1}, 'verification_sha256': '7' * 64,
-                           'approved_pins_match': False, 'cached_assets': []}
+                tooling = {'schema': 2, 'kind': 'dev-pair-verified-codex-toolset-proposal', 'reviewed_source_sha': source,
+                           'toolset': toolset, 'assets': {name: {'sha256': asset[3], 'bytes': asset[2]}
+                                                           for name, asset in profile.ASSETS.items()},
+                           'verification_sha256': {'codex': '7' * 64, profile.COMPANION: '8' * 64}, 'cached_assets': []}
                 tooling_file = remote / 'tooling.json'
                 tooling_file.write_bytes(input_helper.canonical(tooling))
                 env = {'GITHUB_ACTIONS': 'true', 'GITHUB_REPOSITORY': publish.REPOSITORY, 'GITHUB_EVENT_NAME': event_name,

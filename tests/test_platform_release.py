@@ -555,6 +555,7 @@ class PlatformReleaseTests(unittest.TestCase):
         self.assertIn('tooling-verified=true\n', outputs.read_text())
         self.assertIn('tooling-build-eligible=false\n', outputs.read_text())
         self.assertEqual(publisher.readonly_json(output / 'tooling.json')[1], verified)
+        self.assertFalse(publisher.public_inputs.nightly_build_eligible({**verified, 'approved_pins_match': True}))
 
     def test_later_paired_offer_uses_both_exact_assets_and_derives_stock_profile(self):
         profile = publisher.public_inputs.codex_toolset

@@ -39,9 +39,10 @@ except ModuleNotFoundError:
 MIB = 1024 ** 2
 STANDARDS = 'b9d4da5d442ac48dba2e8be62d81b5bdc83690b8'
 CODEX_SOURCE = 'd32063f96c2dff1dc96af839b3952abb6acfeda4'
+CODEX_VERSION = '0.169.0'
 DBX_SOURCE = '40c3cd724faa434aeb0a23e28776665b92de68bd'
 FEDORA = fedora_oci.IMAGE
-RELEASE = 'https://github.com/openai/codex/releases/download/rust-v0.169.0/'
+RELEASE = 'https://github.com/openai/codex/releases/download/rust-v' + CODEX_VERSION + '/'
 ARTIFACTS = {
     'codex.tar.gz': (RELEASE + 'codex-x86_64-unknown-linux-musl.tar.gz', 117805733,
                      '9af4d751fce183faedea629437d5252dbf458eeb04130cf4f97be844621ea985'),
@@ -154,7 +155,15 @@ def read_tooling(path, revision=None):
 
 
 def nightly_build_eligible(tooling):
-    return tooling['schema'] == 2 or tooling['approved_pins_match'] is True
+    return tooling['schema'] == 2 or tooling['approved_pins_match'] is True and pinned_single_tooling(tooling)
+
+
+def pinned_single_tooling(tooling):
+    wanted = {'archive': ARTIFACTS['codex.tar.gz'], 'bundle': ARTIFACTS['codex.sigstore']}
+    return (tooling['version'] == CODEX_VERSION and tooling['source_sha'] == CODEX_SOURCE
+            and tooling['binary'] == {'sha256': CODEX_SHA, 'bytes': CODEX_BYTES}
+            and all((tooling['assets'][name]['bytes'], tooling['assets'][name]['sha256']) == item[1:]
+                    for name, item in wanted.items()))
 
 
 def selected_tooling(tooling=None):
