@@ -9,13 +9,16 @@ Merge through the independent branch and required-check policy, then authorize t
 | Setting | Value |
 | --- | --- |
 | `PLATFORM_PREVIOUS_SHA256` | Previously verified platform index digest, or `initial` for an empty staging store |
-| `PLATFORM_ARTIFACT_BYTES` | Independently available no-spend Actions artifact capacity covering three 2GiB OCI archives, host and subject files, and transport overhead |
+| `PLATFORM_ARTIFACT_BYTES` | Independently available no-spend capacity of at least 6,481,641,472 bytes for three OCI archives, the host and attested subject, and transport overhead. The paired tooling cache raises the required allocation to 7,018,512,384 bytes. |
 
 A release requires the protected push event, exact clean checkout, first run attempt,
 integrated placement/review/renewal source and a currently verified upstream stable
-Codex tag matching the repository's signed input pins. The publisher checks for a
-new official version before starting the build. A changed stable release requires a
-matching reviewed pin update or the separately approved refresh resolver.
+Codex tag matching the repository's signed input pins. The workflow accepts the
+fixed 0.169.0 baseline when it is the official stable release. For the reviewed
+0.172.0 pair, it verifies both official executables and their respective Sigstore
+bundles, then stages a one-day `full-tooling-<source>` cache shared by the two
+role builders and checked again by the publisher. A different official stable
+release holds full publication pending a reviewed tooling baseline.
 
 Only the publication job receives GitHub attestation permissions. It attests the
 exact `platform.json` schema 2 file after verifying the four build outputs. The
@@ -59,7 +62,11 @@ save and image-copy overlap plus the 8GiB guest reserve. The existing outer
 2,640-second window reserves up to 240 seconds each for guest export and outer
 validation. The guest work allowance is 1,800 seconds and the VM has a
 2,400-second ceiling. The controller verifies the archive and completes its
-owned teardown before the Actions upload step can run.
+owned teardown before the Actions upload step can run. A paired role part also
+binds an offline fresh turn and a resumed turn to the sealed image, source and
+publishing run. The check exercises the signed companion and standard Responses
+through the actual broker using a local synthetic upstream. The destination
+still requires its own signed observations and funded continuity checks.
 
 The separate DevBox build consumes the exact placement recipe, signed Fedora
 OCI base and pinned Distrobox entry. It publishes the outer immutable OCI
@@ -208,25 +215,26 @@ and installer receipt remain available for recovery.
 The protected `agent-refresh.yml` workflow declares 04:00 Asia/Tokyo and a fixed
 on-demand entry on protected main. Provision the separate `agent-refresh`
 environment and enable `PLATFORM_AGENT_REFRESH_ENABLED` only under authorized
-release custody. The environment supplies the exact current
-`PLATFORM_PREVIOUS_SHA256`, stable full `PLATFORM_BASE_SHA256`, and allocated
-`PLATFORM_AGENT_ARTIFACT_BYTES`, including bounded temporary public input
-retention. D's independent file-subject policy pins the separate agent workflow
-under the maintenance and development `agent_refresh` fields.
+release custody. Supply the stable full `PLATFORM_BASE_SHA256` and at least
+4,836,163,584 available bytes in `PLATFORM_AGENT_ARTIFACT_BYTES` for two role
+archives, the subject and a 512MiB public tooling cache. The site's protected
+predecessor comes from its active selection. D's independent file-subject policy
+pins the separate agent workflow under the maintenance and development
+`agent_refresh` fields.
 
 The resolver uses the official latest stable release, its exact Git tag
-commit and role-appropriate x86_64 archive and Sigstore asset. It bootstraps
-Cosign from the reviewed pinned digest and verifies the binary against the
-official workflow, tag, repo, issuer and source. Both role jobs share the
-eligible exact verified assets inside the run and reverify them through the
-existing authenticated producer. A new version or altered signed bytes yield
-a `tooling.json` pin proposal for independent review. The live release keeps its
-previous verified artifact pending approval of the new exact build inputs.
+commit and the x86_64 archives and Sigstore bundles for the selected profile.
+It verifies each executable using the reviewed Cosign digest and the official
+workflow, tag, repository, issuer and source. Both role jobs reverify the
+shared signed inputs. Paired builds must produce both sealed role
+qualifications before publication. An authenticated newer single-executable
+proposal outside the reviewed pins is retained for review as `proposal-only`.
+The active release stays selected while the proposal is under review.
 
-The resulting `dev-pair-agent-release` index contains two agents and refers
-to the exact previous selection and full stable platform base. The host uses
-the same intake with `--agent-only --previous <digest>`. Intake validates that
-the base matches the retained previous selection, so an agent-only operation
+The resulting schema 3 `dev-pair-agent-release` index contains two agents and
+binds the full stable platform base. The host uses the same intake with
+`--agent-only --previous <digest>` to bind its own active predecessor. Intake
+checks that selection against the retained base, so an agent-only operation
 retains the prior host bundle and DevBox. U derives the local activation plan
 after the actual artifacts and per-job manifests are verified.
 

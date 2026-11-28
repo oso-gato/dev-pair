@@ -2,12 +2,15 @@
 
 GitHub Actions starts the protected `agent-refresh.yml` run at 04:00 JST. Its fixed
 manual dispatch accepts no build or source arguments. The independently approved
-workflow verifies the official latest stable release tag, source commit, archive,
-executable and Sigstore bundle. Each disposable role builder verifies the selected
-bytes and signature again. Its authenticated native Fedora guest binds the selected
-tooling to that role’s exact reviewed checkout and input context. The hosted
-publisher attests the single canonical portable agent index. The normal full
-platform publisher keeps its existing fixed-input behavior.
+workflow verifies the official latest stable release tag, source commit, and
+each selected executable and its Sigstore bundle. Each role builder verifies
+the selected bytes and signatures again. Its authenticated native Fedora guest
+binds the tooling to that role’s exact reviewed checkout and input context.
+For paired tooling, both candidate images must complete a fresh turn and saved
+session resume with the signed companion on the standard Responses path in the
+offline qualification. The hosted publisher attests the resulting canonical
+portable agent index. The full build workflow has its own reviewed baseline
+and allocation. [Protected platform publication](platform-release.md)
 
 A schema 3 agent index fixes the retained full platform base and leaves the site
 predecessor empty. The protected destination supplies the exact active local
@@ -51,8 +54,10 @@ The bridge performs no package pruning and preserves the active and recovery byt
 
 The latest scheduled outcome is written to the protected renewal control directory
 as `agent-nightly.json`. It records the observed run or missed window and the exact
-retained site release, platform and Codex version. A late observation can see a
-failed or missed run without attempting activation outside the schedule window.
+retained site release, platform and Codex version. `proposal-only` identifies
+an authenticated run that retained a tooling proposal without publishing either
+role image. The bridge leaves the active release selected. A late observation
+can see a failed or missed run without attempting activation outside the schedule window.
 Discovery uses a separate fixed scratch directory, which reclaims only its owned
 partial portable index on a later attempt.
 
