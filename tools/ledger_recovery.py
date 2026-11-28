@@ -422,11 +422,10 @@ def manifest_for(snapshot, summary, backup_id):
 def backup(source, destination, deadline):
     source = trusted_directory(source)
     check_admission(source)
-    for name in ('ledger.sqlite3', 'ledger.sqlite3-journal', 'ledger.sqlite3-wal', 'ledger.sqlite3-shm'):
-        f = source / name
-        if f.exists() or f.is_symlink():
-            p.private_file(f)
-    src = connect_readonly(source / 'ledger.sqlite3', deadline)
+    primary = source / 'ledger.sqlite3'
+    for suffix in ('-journal', '-wal', '-shm'):
+        p._private_sidecar(primary.with_name(primary.name + suffix))
+    src = connect_readonly(primary, deadline)
     page_size = src.execute('PRAGMA page_size').fetchone()[0]
     root = trusted_directory(destination, create=True)
     backup_id = uuid.uuid4().hex

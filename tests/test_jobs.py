@@ -629,6 +629,52 @@ class DurableJobsTests(unittest.TestCase):
         self.assertEqual((dest/'manifest.json').read_bytes(),manifest)
         self.assertEqual((dest/'COMPLETE').read_bytes(),complete)
 
+    def test_online_backup_rereads_a_disappearing_optional_sqlite_journal(self):
+        import ledger_recovery as recovery
+
+        self.prepared()
+        expected = self.cli('inspect', 'job-one')
+        journal = self.state / 'ledger.sqlite3-journal'
+        original_lstat = pathlib.Path.lstat
+        for detached in (False, True):
+            with self.subTest(detached=detached):
+                writer = sqlite3.connect(self.state / 'ledger.sqlite3', isolation_level=None)
+                self.addCleanup(writer.close)
+                writer.execute('BEGIN IMMEDIATE')
+                writer.execute("UPDATE jobs SET state='uncommitted'")
+                with journal.open('rb') as held:
+                    samples = []
+
+                    def sample(path):
+                        if path == journal:
+                            samples.append(path)
+                            if len(samples) == 1:
+                                writer.rollback()
+                                info = os.fstat(held.fileno())
+                                self.assertEqual(info.st_nlink, 0)
+                                if detached:
+                                    return info
+                        return original_lstat(path)
+
+                    backup = self.root / f'backup-{detached}'
+                    with patch.object(pathlib.Path, 'lstat', sample):
+                        recovery.backup(self.state, backup, time.monotonic() + 5)
+                    self.assertEqual(len(samples), 2 if detached else 1)
+                writer.close()
+                restored = self.root / f'restored-{detached}'
+                recovery.run('restore', backup, restored)
+                state = protocol.Ledger(restored)
+                try:
+                    self.assertEqual(state.inspect('job-one'), expected)
+                finally:
+                    state.close()
+
+        journal.symlink_to(self.state / 'ledger.sqlite3')
+        refused = self.root / 'refused-backup'
+        self.assertIn('Recovery blocked: invalid or unavailable snapshot (ValueError)',
+                      self.cli('backup', refused, ok=False))
+        self.assertFalse(refused.exists())
+
     def test_recovery_real_sqlite_concurrency_busy_deadline_and_killed_staging(self):
         import ledger_recovery as recovery
         self.prepared()
