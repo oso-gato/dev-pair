@@ -703,8 +703,9 @@ def report_witness(data, overflow=False, *, include_bytes=True):
 
 class ReportPipe:
     """One controller-owned pipe pair; QEMU must never fall back to base."""
-    def __init__(self, directory):
+    def __init__(self, directory, *, retire_paths=True):
         self.directory = directory
+        self.retire_paths = retire_paths
         self.base = directory / 'result'
         self.reader = self.keeper = None
         self.paths = {}
@@ -739,14 +740,18 @@ class ReportPipe:
 
     def release_keeper(self):
         if self.keeper is not None:
-            os.close(self.keeper)
-            self.keeper = None
+            fd, self.keeper = self.keeper, None
+            os.close(fd)
 
     def close(self):
-        self.release_keeper()
-        if self.reader is not None:
-            os.close(self.reader)
-            self.reader = None
+        try:
+            self.release_keeper()
+        finally:
+            if self.reader is not None:
+                fd, self.reader = self.reader, None
+                os.close(fd)
+        if not self.retire_paths:
+            return
         for path, identity in self.paths.items():
             try:
                 info = path.lstat()
@@ -1317,7 +1322,9 @@ class Probe:
         vm_seconds = VM_SECONDS
         if self.release is not None:
             args, vm_seconds = self.release.vm_arguments(args, self.image)
-        with ReportPipe(self.root / 'disks') as report_pipe:
+        # On a mapper, the guarded volume teardown owns the report names.
+        # The pipe context only owns its descriptors.
+        with ReportPipe(self.root / 'disks', retire_paths=self.storage.mapper_binding is None) as report_pipe:
             console, report_data = self.helper(args, timeout=vm_seconds, report_pipe=report_pipe, observe_network=True)
         if self.scenario == 'maintenance':
             emit_text('DP_SERIAL_TAIL\n', console, 24000)
@@ -1383,8 +1390,17 @@ class Probe:
             else:
                 self.reconcile_processes()
 
+        def clean_engine(argv):
+            def invoke(seconds):
+                nonlocal attempted
+                # Even an unsuccessful cleanup command can leave a helper.
+                attempted = False
+                return subprocess.run(argv, capture_output=True, env=SAFE_ENV, timeout=seconds)
+
+            return self.backing_call(20, invoke, cleanup=True)
+
         try:
-            self.cleanup_owned(reconcile)
+            self.cleanup_owned(reconcile, clean_engine)
         except BaseException:
             if mapped and self.storage.started:
                 reconcile()
@@ -1395,12 +1411,16 @@ class Probe:
                 self.mapper_helper.close()
                 self.mapper_helper = None
 
-    def cleanup_owned(self, reconcile):
+    def verify_scratch_identity(self):
+        with self.storage.proof_guard():
+            info = self.lease.lstat()
+            require(stat.S_ISDIR(info.st_mode) and not self.lease.is_symlink() and info.st_uid == os.getuid() and
+                    (info.st_dev, info.st_ino) == self.scratch_identity, 'scratch identity changed; cleanup refused')
+
+    def cleanup_owned(self, reconcile, clean_engine):
         # No system reset, prune, shared storage deletion or runner cleanup.
         # Rootful storage exists solely below the controller's mkdtemp leaf.
-        info = self.lease.lstat()
-        require(stat.S_ISDIR(info.st_mode) and not self.lease.is_symlink() and info.st_uid == os.getuid() and
-                (info.st_dev, info.st_ino) == self.scratch_identity, 'scratch identity changed; cleanup refused')
+        self.verify_scratch_identity()
         if self.image_copy_active:
             require(self.storage.started, 'image copy worker unresolved; owned scratch preserved')
             reconcile()
@@ -1413,13 +1433,10 @@ class Probe:
                 node = path.lstat()
                 require(stat.S_ISDIR(node.st_mode) and kernel_storage.identity(node) == expected,
                         'engine path changed; owned scratch preserved')
-            result = self.backing_call(20, lambda seconds: subprocess.run(
-                self.podman + ['rm', '--force', '--all'], capture_output=True, env=SAFE_ENV, timeout=seconds), cleanup=True)
+            result = clean_engine(self.podman + ['rm', '--force', '--all'])
             require(result.returncode == 0, 'engine cleanup failed; owned scratch preserved for reconciliation: ' +
                     evidence_tail(result.stderr, 1500))
-            remaining = self.backing_call(20, lambda seconds: subprocess.run(
-                self.podman + ['ps', '--all', '--external', '--format={{.ID}}'],
-                capture_output=True, env=SAFE_ENV, timeout=seconds), cleanup=True)
+            remaining = clean_engine(self.podman + ['ps', '--all', '--external', '--format={{.ID}}'])
             require(remaining.returncode == 0 and not remaining.stdout.strip(),
                     'engine resource inventory unresolved; owned scratch preserved: ' +
                     evidence_tail(remaining.stderr, 1500))
@@ -1428,6 +1445,9 @@ class Probe:
         if self.release is not None:
             self.release.close()
         self.storage.release()
+        if self.storage.mapper_binding is not None:
+            self.storage.parent_free(reserve=False)
+            self.verify_scratch_identity()
         self.lease.rmdir()
         self.phase('cleanup', 'pass', 'Verified owned process, mount, loop and backing removal')
 

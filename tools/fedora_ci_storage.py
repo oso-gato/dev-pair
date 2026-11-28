@@ -1,4 +1,5 @@
 """Fixed physical storage for the disposable Fedora CI controller."""
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -578,23 +579,30 @@ class KernelStorage:
             os.close(self.mapper_fd)
             self.mapper_fd = None
 
-    def mounts(self):
+    @contextmanager
+    def proof_guard(self):
         try:
-            return mount_table()
-        except (OSError, ValueError):
+            yield
+        except BaseException:
+            # The controller's deadline can interrupt kernel path and mount
+            # reads as well as the worker. Any incomplete proof is terminal.
             if self.mapper_binding is not None:
                 self.mapper_changed = True
             raise
 
+    def mounts(self):
+        with self.proof_guard():
+            return mount_table()
+
     def parent_free(self, pending=0, *, rows=None, reserve=True, end=None):
-        try:
+        with self.proof_guard():
             fd = open_directory(self.lease)
             try:
                 node = os.fstat(fd)
                 require(identity(node) == self.lease_identity and node.st_uid == os.getuid() and not node.st_mode & 0o022,
                         'owned backing directory identity changed')
                 mount_id = fd_mount_id(fd)
-                table = self.mounts() if rows is None else rows
+                table = mount_table() if rows is None else rows
                 matches = [row for row in table if row[0] == mount_id]
                 require(len(matches) == 1 and matches[0][1] == device_name(node.st_dev) and matches[0][6] == 'ext4' and
                         matches[0][2] == pathlib.Path('/') and not matches[0][5] and
@@ -614,10 +622,6 @@ class KernelStorage:
                 fs = os.fstatvfs(fd)
             finally:
                 os.close(fd)
-        except (OSError, ValueError):
-            if self.mapper_binding is not None:
-                self.mapper_changed = True
-            raise
         free = fs.f_bavail * fs.f_frsize
         if reserve:
             require(free >= HOST_RESERVE + pending and fs.f_favail >= PARENT_FREE_INODES,

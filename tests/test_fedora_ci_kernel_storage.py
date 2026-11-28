@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -504,6 +505,169 @@ class HostedMapperTests(unittest.TestCase):
                     reconcile.assert_called_once()
                     engine.assert_not_called()
                     release.assert_not_called()
+
+    def test_interrupted_copy_rechecks_processes_after_successful_or_failed_engine_cleanup(self):
+        for failing in (None, 'rm', 'ps'):
+            with self.subTest(failing=failing), tempfile.TemporaryDirectory() as directory:
+                lease = Path(directory) / 'lease'
+                lease.mkdir()
+                probe = ci.Probe('a'*40, lease)
+                probe.storage.mapper_fd = storage.open_directory(lease)
+                probe.storage.mapper_binding = 'a'*64
+                probe.storage.started = probe.image_copy_active = probe.engine_activity = True
+                events, owned = [], {'copy'}
+
+                def reconcile(**_options):
+                    events.append('reap')
+                    owned.clear()
+
+                def engine(argv, **_options):
+                    action = 'rm' if 'rm' in argv else 'ps'
+                    events.append(action)
+                    owned.add(action + '-helper')
+                    if action == 'ps' and action == failing:
+                        raise OSError('fixture inventory refusal')
+                    return subprocess.CompletedProcess(argv, int(action == failing), b'', b'')
+
+                def release():
+                    self.assertFalse(owned)
+                    events.append('release')
+
+                with (mock.patch.object(probe.storage, 'parent_free'),
+                      mock.patch.object(probe.storage, 'verify_engine_mount'),
+                      mock.patch.object(probe, 'reconcile_processes', side_effect=reconcile),
+                      mock.patch.object(ci.subprocess, 'run', side_effect=engine),
+                      mock.patch.object(probe.storage, 'release', side_effect=release),
+                      contextlib.redirect_stdout(io.StringIO())):
+                    if failing is None:
+                        probe.cleanup()
+                        self.assertEqual(events, ['reap', 'rm', 'ps', 'reap', 'release'])
+                        self.assertFalse(lease.exists())
+                    else:
+                        with self.assertRaises((ci.Blocked, OSError)):
+                            probe.cleanup()
+                        self.assertEqual(events, ['reap', 'rm', 'reap'] if failing == 'rm' else ['reap', 'rm', 'ps', 'reap'])
+                        self.assertTrue(lease.is_dir())
+
+    def test_controller_alarm_during_mapped_proof_latches_before_cleanup(self):
+        for interrupted in ('mount_table', 'open_directory'):
+            with self.subTest(interrupted=interrupted), tempfile.TemporaryDirectory() as directory:
+                lease = Path(directory) / 'lease'
+                lease.mkdir()
+                probe = ci.Probe('a'*40, lease)
+                fd = storage.open_directory(lease)
+                row = (storage.fd_mount_id(fd), storage.device_name(os.fstat(fd).st_dev), Path('/'), Path('/'),
+                       ['rw'], [], 'ext4', ['rw'])
+                os.close(fd)
+                with (mock.patch.object(storage, 'mount_table', return_value=[row]),
+                      mock.patch.object(storage, 'verify_native_device', side_effect=storage.MapperParent),
+                      mock.patch.object(probe.storage, 'measure_mapper', return_value='a'*64) as measure,
+                      mock.patch.object(probe, 'reconcile_processes') as reconcile,
+                      mock.patch.object(probe.storage.overlay, 'release') as overlay,
+                      mock.patch.object(probe.storage.overhead, 'release') as overhead):
+                    probe.storage.parent_free(reserve=False)
+                    probe.storage.started = True
+
+                    def alarm(*_args):
+                        signal.raise_signal(signal.SIGALRM)
+                        self.fail('controller alarm did not interrupt proof')
+
+                    with (mock.patch.object(storage, interrupted, side_effect=alarm),
+                          self.assertRaisesRegex(ci.Blocked, 'phase wall-time budget')):
+                        with ci.deadline(5):
+                            probe.storage.observe()
+                    self.assertTrue(probe.storage.mapper_changed)
+                    with self.assertRaisesRegex(storage.StorageBlocked, 'binding changed'):
+                        probe.cleanup()
+                    reconcile.assert_called_once()
+                    measure.assert_called_once()
+                    overlay.assert_not_called()
+                    overhead.assert_not_called()
+                    self.assertTrue(lease.is_dir())
+
+    def test_mapped_capacity_refusal_preserves_the_verified_binding(self):
+        lease = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fd = storage.open_directory(lease)
+        row = (storage.fd_mount_id(fd), storage.device_name(os.fstat(fd).st_dev), Path('/'), Path('/'),
+               ['rw'], [], 'ext4', ['rw'])
+        os.close(fd)
+        kernel = storage.KernelStorage(lease, mock.Mock(), mock.Mock(return_value='a'*64))
+        self.addCleanup(kernel.close_mapper)
+        fs = SimpleNamespace(f_frsize=4096, f_bavail=0, f_favail=4, f_flag=0)
+        with (mock.patch.object(storage, 'mount_table', return_value=[row]),
+              mock.patch.object(storage, 'verify_native_device', side_effect=storage.MapperParent),
+              mock.patch.object(storage.os, 'fstatvfs', return_value=fs)):
+            with self.assertRaisesRegex(storage.StorageBlocked, 'reserve insufficient'):
+                kernel.parent_free()
+            self.assertEqual(kernel.mapper_binding, 'a'*64)
+            self.assertFalse(kernel.mapper_changed)
+            self.assertEqual(kernel.parent_free(reserve=False), 0)
+
+    def test_mapper_vm_report_closes_descriptors_and_preserves_fifo_names(self):
+        lease = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        probe = ci.Probe('a'*40, lease)
+        probe.storage.mapper_binding = 'a'*64
+        probe.image = 'synthetic'
+        disks = probe.root / 'disks'
+        disks.mkdir(parents=True)
+        descriptors = []
+
+        def refused(_args, *, report_pipe, **_options):
+            descriptors.extend((report_pipe.reader, report_pipe.keeper))
+            probe.storage.mapper_changed = True
+            raise storage.StorageBlocked('state')
+
+        with (mock.patch.object(probe, 'storage_measurement'),
+              mock.patch.object(probe, 'helper', side_effect=refused),
+              mock.patch.object(ci.os, 'access', return_value=False)):
+            with self.assertRaisesRegex(storage.StorageBlocked, '^state$'):
+                probe.boot()
+        self.assertEqual(sorted(path.name for path in disks.iterdir()), ['result.in', 'result.out'])
+        self.assertTrue(all(stat.S_ISFIFO(path.lstat().st_mode) for path in disks.iterdir()))
+        for fd in descriptors:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+    def test_report_pipe_creation_failure_respects_name_custody(self):
+        for mapped in (False, True):
+            with self.subTest(mapped=mapped), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory)
+                mkfifo = os.mkfifo
+
+                def partial(path, mode):
+                    if path.name == 'result.out':
+                        raise OSError('fixture second FIFO refusal')
+                    mkfifo(path, mode)
+
+                with mock.patch.object(ci.os, 'mkfifo', side_effect=partial):
+                    with self.assertRaisesRegex(OSError, 'second FIFO'):
+                        with ci.ReportPipe(base, retire_paths=not mapped):
+                            self.fail('incomplete FIFO pair entered')
+                self.assertEqual((base / 'result.in').is_fifo(), mapped)
+
+    def test_final_mapper_lease_rmdir_refuses_a_reused_path(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        lease = base / 'lease'
+        lease.mkdir()
+        probe = ci.Probe('a'*40, lease)
+        probe.storage.mapper_fd = storage.open_directory(lease)
+        probe.storage.mapper_binding = 'a'*64
+        probe.storage.started = True
+        original = base / 'original-lease'
+
+        def replace_lease():
+            lease.rename(original)
+            lease.mkdir()
+
+        with (mock.patch.object(probe.storage, 'parent_free') as proof,
+              mock.patch.object(probe.storage, 'release', side_effect=replace_lease),
+              mock.patch.object(probe, 'reconcile_processes') as reconcile):
+            with self.assertRaisesRegex(ci.Blocked, 'scratch identity changed'):
+                probe.cleanup()
+            self.assertEqual(proof.call_count, 2)
+            reconcile.assert_called_once()
+        self.assertTrue(lease.is_dir() and original.is_dir())
+        self.assertTrue(probe.storage.mapper_changed)
 
     def test_pre_copy_refusal_preserves_both_workspace_leases_before_any_engine_or_delete(self):
         lease = Path(self.enterContext(tempfile.TemporaryDirectory()))
