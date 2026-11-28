@@ -164,9 +164,28 @@ class CapsuleTests(unittest.TestCase):
             'guest.py=/payload/guest.py',
             'public_inputs.py=/payload/public_inputs.py',
             'fedora_oci.py=/payload/fedora_oci.py',
+            'codex_toolset.py=/payload/codex_toolset.py',
             'manifest.json=/payload/manifest.json',
             'maintenance-inputs.tar.gz=/payload/maintenance-inputs.tar.gz',
         ])
+        payload = probe.root / 'payload'
+        companion = payload / 'codex_toolset.py'
+        self.assertEqual(probe.handoff['codex_toolset_helper_sha256'], ci.file_hash(companion))
+        environment = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
+        isolated = subprocess.run(
+            [sys.executable, '-IB', str(payload / 'public_inputs.py'), 'extract',
+             '--payload', str(payload / 'maintenance-inputs.tar.gz'), '--manifest', str(payload / 'manifest.json'),
+             '--expected-manifest-sha256', probe.handoff['manifest_sha256'], '--output', str(fixture.root / 'iso-recipient')],
+            cwd=payload, env=environment, capture_output=True, check=True, timeout=5)
+        self.assertIn('transport integrity', json.loads(isolated.stdout)['verification'])
+        with patch.object(guest, 'command') as extract:
+            companion.unlink()
+            with self.assertRaises(FileNotFoundError):
+                guest.admit_inputs(payload, probe.handoff, fixture.root / 'missing-helper')
+            companion.write_text('unexpected helper')
+            with self.assertRaisesRegex(ValueError, 'Signed toolset implementation identity mismatch'):
+                guest.admit_inputs(payload, probe.handoff, fixture.root / 'substituted-helper')
+            extract.assert_not_called()
     def test_bounded_header_variants_and_incomplete_streams(self):
         buffers,payload=operands(b'x'*5100)
         for uid in (1000,2**32-1):

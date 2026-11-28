@@ -32,6 +32,8 @@ BROKER_MODULES = ('provider_broker.py', 'provider_billing.py', 'job_protocol.py'
 FIXTURE = 'dev-pair-stock-responses-qualification-v1'
 DIRECTIVE = 'Complete the supplied offline role qualification task with the provided local tool.'
 BODY_LIMIT = 128 * 1024
+LAYER_NAMES = 32768
+LAYER_NAME_BYTES = 8 * MIB
 
 
 def sha(data):
@@ -135,6 +137,8 @@ class SealedRole:
         self.files = {path: name for name, path in ARCHIVE_PATH.items()}
         self.ancestors = {str(parent) for leaf in self.files for parent in PurePosixPath(leaf).parents if str(parent) != '.'}
         self.resolved = {}
+        self.symlinks = set()
+        self.symlink_bytes = 0
         self.expansion = 0
         self.limits = {'codex': tooling['binary']['bytes'], 'companion': tooling['companion']['bytes'],
                        'catalog': tooling['catalog']['derived']['bytes'], 'runtime': 256 * 1024,
@@ -147,6 +151,16 @@ class SealedRole:
         from fedora_rpm_cache import inspect_layer
 
         changes, removed = {}, set()
+        directory_uses, hardlink_targets = set(), set()
+        name_bytes = 0
+
+        def claim(names, name):
+            nonlocal name_bytes
+            if name not in names:
+                name_bytes += len(name.encode())
+                require(len(directory_uses) + len(hardlink_targets) < LAYER_NAMES and name_bytes <= LAYER_NAME_BYTES,
+                        'sealed layer path proof exceeds its bound')
+                names.add(name)
 
         def under(name, parent):
             return not parent or name == parent or name.startswith(parent + '/')
@@ -164,13 +178,25 @@ class SealedRole:
                         'unsupported OCI root directory metadata')
                 return
             path = PurePosixPath(name)
-            require(not path.is_absolute() and str(path) == name and '..' not in path.parts, 'noncanonical sealed layer path')
+            require(not path.is_absolute() and str(path) == name and '..' not in path.parts
+                    and len(path.parts) <= 64 and len(name.encode()) <= 4096, 'noncanonical sealed layer path')
             require(not any(under(name, shadow) for shadow in SHADOWS), 'unexpected stock Codex loader resource')
+            claim(directory_uses, str(path.parent))
+            if member.issym() and name not in self.symlinks:
+                self.symlink_bytes += len(name.encode())
+                require(len(self.symlinks) < LAYER_NAMES and self.symlink_bytes <= LAYER_NAME_BYTES,
+                        'sealed archive symlink inventory exceeds its bound')
+                self.symlinks.add(name)
             if member.islnk():
-                target = PurePosixPath(link.removeprefix('./'))
-                require(link and not target.is_absolute() and '..' not in target.parts, 'unsafe sealed layer hardlink')
-                require(str(target) not in self.files and str(target) not in self.ancestors,
+                link = link.removeprefix('./')
+                target = PurePosixPath(link)
+                require(link not in ('', '.') and not target.is_absolute() and str(target) == link
+                        and '..' not in target.parts and len(target.parts) <= 64 and len(link.encode()) <= 4096,
+                        'unsafe sealed layer hardlink')
+                require(not {name, link} & (self.files.keys() | self.ancestors),
                         'sealed layer hardlink aliases a protected role member')
+                claim(hardlink_targets, link)
+                claim(directory_uses, str(target.parent))
             if path.name.startswith('.wh.'):
                 parent = '' if str(path.parent) == '.' else str(path.parent)
                 opaque = path.name == '.wh..wh..opq'
@@ -205,6 +231,14 @@ class SealedRole:
             changes[name] = {'sha256': checksum.hexdigest(), 'bytes': size, 'mode': member.mode}
 
         digest, size = inspect_layer(stream, maximum, end, inspect, ownership=True)
+        # This profile permits symlink leaves and ordinary hardlinks. Traversing
+        # any current or earlier symlink as an archive parent, or using one as a
+        # hardlink target, would make inode identity depend on extractor order.
+        require(not hardlink_targets & self.symlinks, 'sealed layer hardlink target is a symlink')
+        for name in directory_uses:
+            require(name not in self.symlinks and not any(str(ancestor) in self.symlinks for ancestor in PurePosixPath(name).parents),
+                    'sealed layer path traverses a symlink')
+
         def hidden(name):
             return any(under(name, hide) and (not opaque or name != hide) for hide, opaque in removed)
 

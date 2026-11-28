@@ -150,11 +150,42 @@ class StockQualificationTests(unittest.TestCase):
         alias.type, alias.linkname = tarfile.LNKTYPE, './opt/dev-pair/bin/codex'
         with self.assertRaisesRegex(Blocked, 'hardlink aliases a protected'):
             self.layer(collector, [], entries=[alias])
-        parent = tarfile.TarInfo('opt/dev-pair/bin')
-        parent.type, parent.linkname = tarfile.SYMTYPE, '/tmp'
-        self.layer(collector, [], entries=[parent])
+        self.layer(collector, [('opt/dev-pair/bin', 0o644, b'foreign parent')])
         with self.assertRaisesRegex(Blocked, 'through a foreign ancestor'):
             self.layer(collector, [(stock.ARCHIVE_PATH['codex'], 0o555, payload['codex'])])
+
+    def test_effective_role_requires_unambiguous_archive_paths_across_layers(self):
+        collector, _ = self.prepared_layer()
+        symbolic = tarfile.TarInfo('usr/etc-alias')
+        symbolic.type, symbolic.linkname = tarfile.SYMTYPE, '../opt/dev-pair'
+        hard = tarfile.TarInfo('usr/share/package-alias')
+        hard.type, hard.linkname = tarfile.LNKTYPE, 'usr/share/package-data'
+        self.layer(collector, [('usr/share/package-data', 0o644, b'genuine layout')], entries=[hard, symbolic])
+        collector.verified_members(self.image, {})
+        for target, reason in (('usr/etc-alias', 'target is a symlink'),
+                               ('usr/etc-alias/bin/codex', 'path traverses a symlink')):
+            hard.linkname = target
+            with self.subTest(target=target), self.assertRaisesRegex(Blocked, reason):
+                self.layer(collector, [], entries=[hard])
+        self.layer(collector, [('usr/.wh.etc-alias', 0o644, b'')])
+        with self.assertRaisesRegex(Blocked, 'path traverses a symlink'):
+            self.layer(collector, [('usr/etc-alias/bin/codex', 0o644, b'ambiguous replacement')])
+
+    def test_effective_role_denies_symlink_parent_or_target_in_either_layer_order(self):
+        collector, _ = self.prepared_layer()
+        for index, target_mode in enumerate(('hardlink-target-parent', 'hardlink-target', 'member-parent')):
+            for reverse in (False, True):
+                symbolic = tarfile.TarInfo(f'usr/fs-alias-{index}-{int(reverse)}')
+                symbolic.type, symbolic.linkname = tarfile.SYMTYPE, '/opt/dev-pair/bin'
+                alias = tarfile.TarInfo('usr/pkgdata')
+                alias.type, alias.linkname = tarfile.LNKTYPE, symbolic.name + '/codex'
+                if target_mode == 'hardlink-target':
+                    alias.linkname = symbolic.name
+                elif target_mode == 'member-parent':
+                    alias.name, alias.linkname = symbolic.name + '/codex', 'usr/cache-file'
+                entries = [alias, symbolic] if reverse else [symbolic, alias]
+                with self.subTest(target_mode=target_mode, reverse=reverse), self.assertRaisesRegex(Blocked, 'symlink'):
+                    self.layer(collector, [], entries=entries)
 
     def test_effective_role_replaces_descendants_on_opaque_whiteouts_and_reintroductions(self):
         collector, payload = self.prepared_layer()

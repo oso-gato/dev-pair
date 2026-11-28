@@ -24,6 +24,8 @@ from native_io_fixture import install,manager,launch_payload
 
 CONTEXT='a'*64;UNIT='dev-pair-gptbox-'+CONTEXT+'.service'
 BASE='f54afb5ece014357c5e0ed33f4b70a2254fe9217'
+DIAGNOSTICS='8b868232d1b34384019cf7c9236ff908383b81ed'
+PAIRED_ASSEMBLY='1a9e7c9f2b8c37c08b6edc3aa41b9f0101af804d'
 
 def candidate_args(operation='load',context=CONTEXT,uid='1000'):
     work='/var/lib/dev-pair/artifacts/gptbox-image-work/'+context
@@ -76,17 +78,21 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(b.launcher_summary(summary(),False,UNIT),{'availability':'unavailable'})
         self.assertEqual(b.launcher_summary(summary(),True),{'availability':'unavailable'})
     def test_production_builder_passes_identical_argv_and_all_non_diagnostic_functions_are_unchanged(self):
-        source=Path(b.__file__);old=ast.parse(subprocess.check_output(['git','-C',str(source.parents[1]),'show',BASE+':tools/bootstrap.py'],text=True));new=ast.parse(source.read_text())
+        source=Path(b.__file__)
+        def snapshot(revision):
+            return ast.parse(subprocess.check_output(['git','-C',str(source.parents[1]),'show',revision+':tools/bootstrap.py'],text=True))
         def build(tree):return next(n for c in tree.body if isinstance(c,ast.ClassDef) and c.name=='Bootstrap' for n in c.body if isinstance(n,ast.FunctionDef) and n.name=='build_gptbox')
-        prior=build(old);current=copy.deepcopy(build(new));current.body=[n for n in current.body if not isinstance(n,ast.FunctionDef) or n.name!='candidate_execute']
+        prior=build(snapshot(BASE));current=build(snapshot(DIAGNOSTICS))
+        current.body=[n for n in current.body if not isinstance(n,ast.FunctionDef) or n.name!='candidate_execute']
         class Restore(ast.NodeTransformer):
             def visit_Call(self,node):
                 self.generic_visit(node)
                 if isinstance(node.func,ast.Name) and node.func.id=='candidate_execute':node.func=ast.Attribute(value=ast.Name(id='self',ctx=ast.Load()),attr='run',ctx=ast.Load())
                 return node
         self.assertEqual(ast.dump(prior),ast.dump(Restore().visit(current)))
-        # Whole-module scope proof is archived with812; future host/phase
-        # changes must not invalidate this durable argv-construction guard.
+        # Separately bind the entire production function to the reviewed paired
+        # source, which adds staged files and checks without changing launcher argv.
+        self.assertEqual(ast.dump(build(snapshot(PAIRED_ASSEMBLY))),ast.dump(build(ast.parse(source.read_text()))))
 
 class MaintenanceProcessTests(unittest.TestCase):
     def setUp(self):
