@@ -454,7 +454,9 @@ def main():
             from platform_release_ci import admitted_refresh
             admitted_refresh(args.source, os.environ)
             source_checkout(SOURCE, args.source)
-            tooling = tooling_row(public_inputs.read_tooling(args.refresh_tooling, args.source))
+            record = public_inputs.read_tooling(args.refresh_tooling, args.source)
+            require(public_inputs.nightly_build_eligible(record), 'verified refresh proposal lacks an admitted build profile')
+            tooling = tooling_row(record)
         elif args.refresh_tooling is not None:
             from platform_release_ci import admitted_push
 

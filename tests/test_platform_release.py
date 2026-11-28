@@ -475,6 +475,27 @@ class PlatformReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(protocol.Blocked, 'official release metadata exceeds'):
                 publisher.official_version()
 
+    def test_full_tooling_cache_is_only_a_bounded_auxiliary_for_paired_subjects(self):
+        names = [publisher.artifact_name(part, self.source) for part in (*protocol.ROLES, 'host', 'subjects')]
+        extra = 'full-tooling-' + self.source
+        inventory = [{'name': name, 'id': i, 'expired': False, 'digest': 'sha256:' + 'a' * 64, 'size_in_bytes': 8192}
+                     for i, name in enumerate([*names, extra], 1)]
+        old = {'kind': 'dev-pair-platform-release', 'source_sha': self.source, 'components': {'maintenance-agent': {}}}
+        paired = {**old, 'components': {'maintenance-agent': {'codex_toolset_sha256': 'a' * 64}}}
+        legacy = intake.artifacts({'artifacts': inventory[:-1], 'total_count': 5}, self.source, False)
+        expanded = intake.artifacts({'artifacts': inventory, 'total_count': 6}, self.source, False)
+        intake.verify_full_tooling_inventory(legacy, old)
+        intake.verify_full_tooling_inventory(expanded, paired)
+        for rows, signed in ((legacy, paired), (expanded, old)):
+            with self.assertRaisesRegex(protocol.Blocked, 'attested paired baseline'):
+                intake.verify_full_tooling_inventory(rows, signed)
+        inventory[-1]['size_in_bytes'] = publisher.public_inputs.TOOLING_CACHE_LIMIT + intake.ZIP_OVERHEAD + 1
+        with self.assertRaisesRegex(protocol.Blocked, 'cache transport exceeds'):
+            intake.artifacts({'artifacts': inventory, 'total_count': 6}, self.source, False)
+        inventory[-1].update(size_in_bytes=8192, name='foreign-tooling-' + self.source)
+        with self.assertRaisesRegex(protocol.Blocked, 'closed release package'):
+            intake.artifacts({'artifacts': inventory, 'total_count': 6}, self.source, False)
+
     def test_newer_signed_stable_carries_exact_public_inputs_for_both_role_builds(self):
         row = json.loads(self.upstream_metadata().replace(b'rust-v0.169.0', b'rust-v0.170.0'))
         companion = publisher.public_inputs.codex_toolset.COMPANION
@@ -518,6 +539,19 @@ class PlatformReleaseTests(unittest.TestCase):
         self.assertEqual(args[args.index('--certificate-github-workflow-sha') + 1], source)
         self.assertEqual(publisher.tooling_row(proposal), {'codex_version': version, 'codex_source_sha': source, 'codex_sha256': binary})
         self.assertEqual(prior.read_text(), 'retained exact previous release')
+        outputs = self.root / 'action-output'
+        event = self.for_push(GITHUB_EVENT_NAME='schedule', GITHUB_OUTPUT=str(outputs),
+                              GITHUB_WORKFLOW_REF=publisher.REPOSITORY + '/' + builder.AGENT_WORKFLOW + '@refs/heads/main',
+                              BASE_PLATFORM='b' * 64, ARTIFACT_BYTES=str(publisher.AGENT_BUDGET + refresh.TOOLING_CACHE_BUDGET))
+        Path(event['GITHUB_EVENT_PATH']).write_bytes(protocol.canonical({'schedule': builder.AGENT_SCHEDULE}))
+        cli = ['platform_tooling_refresh.py', '--source', self.source, '--output', str(output), '--actions']
+        with (mock.patch.dict(os.environ, event, clear=True), mock.patch.object(sys, 'argv', cli),
+              mock.patch.object(refresh, 'resolve', return_value=verified), redirect_stdout(io.StringIO()) as messages):
+            refresh.main()
+        self.assertIn('TOOLING_REFRESH_DEFERRED', messages.getvalue())
+        self.assertIn('tooling-verified=true\n', outputs.read_text())
+        self.assertIn('tooling-build-eligible=false\n', outputs.read_text())
+        self.assertEqual(publisher.readonly_json(output / 'tooling.json')[1], verified)
 
     def test_later_paired_offer_uses_both_exact_assets_and_derives_stock_profile(self):
         profile = publisher.public_inputs.codex_toolset

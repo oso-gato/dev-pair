@@ -25,6 +25,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       tooling-verified: ${{ steps.tooling.outputs.tooling-verified }}
+      tooling-build-eligible: ${{ steps.tooling.outputs.tooling-build-eligible }}
       base: ${{ steps.tooling.outputs.base }}
       artifact-bytes: ${{ steps.tooling.outputs.artifact-bytes }}
     steps:
@@ -52,7 +53,7 @@ jobs:
 
   agent:
     needs: resolve
-    if: needs.resolve.outputs.tooling-verified == 'true'
+    if: needs.resolve.outputs.tooling-verified == 'true' && needs.resolve.outputs.tooling-build-eligible == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:

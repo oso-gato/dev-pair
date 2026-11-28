@@ -57,6 +57,7 @@ SOURCE_LIMIT = 32 * MIB
 PAYLOAD_LIMIT = 192 * MIB
 EXPANSION_LIMIT = 384 * MIB
 WORK_LIMIT = 1536 * MIB
+TOOLING_CACHE_LIMIT = 512 * MIB
 FILE_LIMIT = 2048
 MANIFEST_LIMIT = 256 * 1024
 EXTRACTION_SECONDS = 120
@@ -150,6 +151,10 @@ def read_tooling(path, revision=None):
     value = tooling_record(json.loads(raw), revision)
     require(raw == canonical(value), 'refresh tooling evidence must be canonical')
     return value
+
+
+def nightly_build_eligible(tooling):
+    return tooling['schema'] == 2 or tooling['approved_pins_match'] is True
 
 
 def selected_tooling(tooling=None):
@@ -487,6 +492,15 @@ def clean_checkout(source, revision, destination, work):
     return destination
 
 
+def verify_checkout_members(root, revision, files, work):
+    names = command(git(root, 'ls-tree', '-r', '-z', '--name-only', revision), work)[0]
+    expected = {name.decode() for name in names.split(b'\0') if name}
+    prefix = root.name + '/'
+    observed = {row['path'][len(prefix):] for row in files
+                if row['path'].startswith(prefix) and not row['path'].startswith(prefix + '.git/')}
+    require(observed == expected, 'transport source file set differs from the exact Git tree')
+
+
 def inventory(root, binary_limit=CODEX_BYTES, expansion_limit=EXPANSION_LIMIT):
     result = []
     for path in sorted(root.rglob('*')):
@@ -620,7 +634,7 @@ def build_within_limit(cache, distrobox, output, *, role='maintenance', tooling=
             if paired:
                 manifest['toolset'] = spec
             inputs.write_text(json.dumps(manifest))
-            argv = [sys.executable, '-I', str(tree / 'dev-pair/tools/candidate.py'), 'prepare',
+            argv = [sys.executable, '-IB', str(tree / 'dev-pair/tools/candidate.py'), 'prepare',
                     '--manifest', str(inputs), '--binary', str(binary), '--fedora-inputs', str(work), '--output', str(tree / 'context')]
             if paired:
                 argv.extend(('--toolset-inputs', str(work)))
@@ -640,6 +654,8 @@ def build_within_limit(cache, distrobox, output, *, role='maintenance', tooling=
                 for name in ('codex', codex_toolset.COMPANION, codex_toolset.CATALOG):
                     (work / name).unlink()
             files = inventory(tree, file_limit, expansion_limit)
+            for name, ref in (('dev-pair', revision), ('distrobox', DBX_SOURCE)):
+                verify_checkout_members(tree / name, ref, files, work)
             payload = output / f'{role}-inputs.tar.gz'
             remaining = WORK_LIMIT - retained_cache - workspace_bytes(output) if paired else payload_limit
             write_payload(tree, files, payload, min(payload_limit, remaining))

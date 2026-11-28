@@ -408,6 +408,7 @@ def entered(source, role, parent, *, rpm_cache=None):
     export = Export(role, final, cache)
     if refresh:
         ci.public.tooling_record(export.tooling, source)
+        require(ci.public.nightly_build_eligible(export.tooling), 'verified refresh proposal lacks an admitted build profile')
     elif full_tooling:
         release.reviewed_full_tooling(export.tooling, source)
     probe = ci.Probe(source, root, role if role in ci.SCENARIOS else 'maintenance', release=export)

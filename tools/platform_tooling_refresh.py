@@ -31,7 +31,7 @@ ASSETS = {'archive': 'codex-x86_64-unknown-linux-musl.tar.gz',
 METADATA_LIMIT = 256 * 1024
 BUNDLE_LIMIT = 256 * 1024
 RESOLVER_SECONDS = 360
-TOOLING_CACHE_BUDGET = 512 * public.MIB
+TOOLING_CACHE_BUDGET = public.TOOLING_CACHE_LIMIT
 ASSET_HOSTS = {'github.com', 'api.github.com', 'objects.githubusercontent.com',
                'release-assets.githubusercontent.com', 'github-releases.githubusercontent.com'}
 
@@ -285,7 +285,10 @@ def main():
         metadata = {'base': base, 'artifact-bytes': quota}
     record = resolve(args.output, args.source, args.cache)
     if args.actions:
-        require(record['schema'] == 2 or record['approved_pins_match'], 'latest stock release lacks a qualified production tooling profile')
+        eligible = public.nightly_build_eligible(record)
+        metadata['tooling-build-eligible'] = str(eligible).lower()
+        if not eligible:
+            ci.emit_text('TOOLING_REFRESH_DEFERRED ', 'verified single-executable proposal awaits profile qualification', 1000)
     if filepath := os.environ.get('GITHUB_OUTPUT'):
         with Path(filepath).open('a') as stream:
             for name, value in metadata.items():

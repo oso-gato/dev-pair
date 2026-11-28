@@ -65,6 +65,12 @@ class PublicInputsTests(unittest.TestCase):
         self.assertNotEqual(missing.returncode, 0)
         files = inputs.inventory(clean)
         self.assertTrue(any(item['path'].endswith('.pack') for item in files))
+        inputs.verify_checkout_members(clean, revision, inputs.inventory(clean.parent), self.work)
+        generated = clean / '__pycache__' / 'fixture.cpython-313.pyc'
+        generated.parent.mkdir()
+        generated.write_bytes(b'not a tracked source file')
+        with self.assertRaisesRegex(ValueError, 'file set differs'):
+            inputs.verify_checkout_members(clean, revision, inputs.inventory(clean.parent), self.work)
 
     def test_git_symlink_and_changed_head_reject_before_checkout(self):
         repo, revision, old = self.source_repo()

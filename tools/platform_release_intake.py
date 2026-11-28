@@ -161,6 +161,9 @@ def artifacts(raw, source, agent, *, allow_expired=False):
     names = {release.artifact_name(part, source) for part in (*roles, 'subjects')}
     if agent:
         names.add(f'agent-tooling-{source}')
+    full_tooling = f'full-tooling-{source}'
+    if not agent and type(values) is list and any(type(row) is dict and row.get('name') == full_tooling for row in values):
+        names.add(full_tooling)
     require(raw.get('total_count') == len(names) and type(values) is list and len(values) == len(names),
             'publisher artifact inventory differs from the closed release package')
     result = {}
@@ -170,9 +173,22 @@ def artifacts(raw, source, agent, *, allow_expired=False):
                 type(row.get('expired')) is bool and (allow_expired or not row['expired']) and type(row.get('digest')) is str and
                 re.fullmatch(r'sha256:[0-9a-f]{64}', row['digest']) and
                 type(row.get('size_in_bytes')) is int and row['size_in_bytes'] > 0, 'publisher artifact is expired or ambiguous')
+        if name == full_tooling:
+            require(row['size_in_bytes'] <= release.public_inputs.TOOLING_CACHE_LIMIT + ZIP_OVERHEAD,
+                    'full tooling cache transport exceeds its bound')
         result[name] = row
     require(len({row['id'] for row in result.values()}) == len(result), 'duplicate artifact ID')
     return result
+
+
+def verify_full_tooling_inventory(rows, index):
+    # The cache is consumed only during protected production. Installed
+    # artifacts are bound by the attested index and never read from this cache.
+    if index['kind'] == 'dev-pair-platform-release':
+        selected = index['components']['maintenance-agent']
+        paired = 'codex_toolset_sha256' in selected
+        require((f'full-tooling-{index["source_sha"]}' in rows) == paired,
+                'full publisher cache does not match the attested paired baseline')
 
 
 def extract_zip(source, destination, wanted, end):
@@ -721,6 +737,7 @@ def discover_full(source, previous, end):
             identity = hashlib.sha256(raw).hexdigest()
             for role in (*ROLES, 'host'):
                 verify_subject(subject, identity, source, run, role, end)
+            verify_full_tooling_inventory(rows, index)
             payloads = bootstrap_payloads(index)
             if selected is None:
                 selected = run, identity, payloads
@@ -774,6 +791,7 @@ def acquire(source, run, expected, previous, end, *, agent=False):
         roles = portable_roles(kind)
         for role in roles if agent else (*roles, 'host'):
             verify_subject(stage / 'platform.json', expected, source, run, role, end)
+        verify_full_tooling_inventory(rows, value)
         if previous is not None:
             prior = previous_release(previous, end)
             if not agent:
