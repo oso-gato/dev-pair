@@ -77,6 +77,68 @@ class FedoraKernelStorageTests(unittest.TestCase):
         self.assertFalse(self.storage.started)
         self.privileged.assert_not_called()
 
+    def test_direct_device_reason_keeps_partition_disk_and_stacked_distinct(self):
+        sysfs = self.lease / 'sys'
+        sysfs.mkdir()
+        disk = sysfs / 'nvme0n1'
+        partition = disk / 'nvme0n1p1'
+        partition.mkdir(parents=True)
+        (partition / 'partition').touch()
+        (sysfs / '259:0').symlink_to(disk)
+        (sysfs / '259:1').symlink_to(partition)
+        self.assertEqual(storage.native_device('259:1', sysfs), ('partition', 'missing-slaves'))
+        slaves = disk / 'slaves'
+        slaves.mkdir()
+        self.assertEqual(storage.native_device('259:0', sysfs), ('disk', 'direct'))
+        self.assertEqual(storage.native_device('259:1', sysfs), ('partition', 'direct'))
+        with mock.patch.object(storage.os, 'scandir', side_effect=PermissionError):
+            self.assertEqual(storage.native_device('259:1', sysfs), ('partition', 'slaves-unavailable'))
+        (slaves / 'underlying').touch()
+        self.assertEqual(storage.native_device('259:0', sysfs), ('disk', 'stacked-device'))
+        self.assertEqual(storage.native_device('259:5', sysfs), ('unknown', 'sysfs-unavailable'))
+        loop = sysfs / 'loop1'
+        loop.mkdir()
+        (sysfs / '7:1').symlink_to(loop)
+        self.assertEqual(storage.native_device('7:1', sysfs), ('disk', 'loop'))
+        for reason in ('missing-slaves', 'slaves-unavailable', 'stacked-device', 'loop'):
+            with mock.patch.object(storage, 'native_device', return_value=('disk', reason)):
+                with self.assertRaisesRegex(storage.StorageBlocked, reason):
+                    storage.verify_native_device('259:0')
+
+    def test_hosted_observer_reports_alias_and_thresholds_without_path_output(self):
+        rows = [(*row[:6], 'ext4', row[7]) for row in storage.mount_table() if row[3] != Path('/mnt')]
+        unit = storage.BLOCK_BYTES
+        stat = SimpleNamespace(f_frsize=unit, f_bavail=storage.INITIAL_PARENT_FREE // unit,
+                               f_favail=storage.PARENT_FREE_INODES, f_flag=0)
+        with (mock.patch.object(storage, 'mount_table', return_value=rows),
+              mock.patch.object(storage.os, 'fstatvfs', return_value=stat),
+              mock.patch.object(storage, 'native_device', return_value=('disk', 'direct'))):
+            report = storage.hosted_storage('/tmp')
+            for part in ('scratch', 'runner_temp'):
+                self.assertEqual((report[part]['free'], report[part]['inodes']), ('meets', 'meets'))
+            self.assertEqual(report['scratch'], report['runner_temp'])
+            self.assertEqual(report['resource'], {'status': 'unavailable', 'reason': 'resource-not-mounted'})
+            stat.f_bavail -= 1
+            stat.f_favail -= 1
+            report = storage.hosted_storage('/tmp')
+            self.assertEqual((report['scratch']['free'], report['scratch']['inodes']), ('below', 'below'))
+        self.assertNotIn('/tmp', str(report))
+        alias = self.lease / 'alias'
+        alias.symlink_to('/tmp')
+        with mock.patch.object(storage, 'mount_table', return_value=rows):
+            report = storage.hosted_storage(str(alias))
+            self.assertEqual(report['runner_temp']['status'], 'unavailable')
+            self.assertNotIn(str(alias), str(report))
+
+    def test_hosted_observer_does_not_open_unrecognized_mount(self):
+        rows = [(*row[:6], 'ext4', row[7]) for row in storage.mount_table() if row[3] != Path('/mnt')]
+        rows.append(('only-a-fixture', '0:3', Path('/'), Path('/mnt'), ['rw'], [], 'autofs', ['rw']))
+        with (mock.patch.object(storage, 'mount_table', return_value=rows),
+              mock.patch.object(storage, 'open_directory', wraps=storage.open_directory) as opened):
+            result = storage.hosted_storage('')
+        self.assertEqual(result['resource']['reason'], 'mount-filesystem-unavailable')
+        self.assertNotIn('mnt', [call.args[0] for call in opened.call_args_list])
+
     def test_loop_detach_requires_exact_backing_and_no_overmount_or_live_mount(self):
         volume = self.storage.overhead
         volume.path.mkdir()

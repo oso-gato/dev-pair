@@ -15,6 +15,8 @@ HOST_RESERVE = 3 * GIB
 OVERHEAD_LIMIT = 4 * GIB
 OVERLAY_LIMIT = 16 * GIB
 PARENT_HEADROOM = 16 * MIB
+INITIAL_PARENT_FREE = HOST_RESERVE + OVERHEAD_LIMIT + OVERLAY_LIMIT + PARENT_HEADROOM
+PARENT_FREE_INODES = 4
 BLOCK_BYTES = 4096
 MOUNTINFO_LIMIT = MIB
 TOOLS = ('/usr/sbin/losetup', '/usr/sbin/mkfs.ext4', '/usr/bin/mount', '/usr/bin/umount')
@@ -63,8 +65,8 @@ def fd_mount_id(fd):
     return match[1].decode()
 
 
-def open_directory(path):
-    return os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC)
+def open_directory(path, parent=None):
+    return os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=parent)
 
 
 def verify_extents(fd, size):
@@ -85,12 +87,109 @@ def verify_extents(fd, size):
     require(end >= size, 'physical backing extent length is incomplete')
 
 
+def native_device(device, sysfs=pathlib.Path('/sys/dev/block')):
+    try:
+        path = (sysfs / device).resolve(strict=True)
+        partition = (path / 'partition').is_file()
+    except (OSError, RuntimeError):
+        return 'unknown', 'sysfs-unavailable'
+    shape = 'partition' if partition else 'disk'
+    disk = path.parent if partition else path
+    if not re.fullmatch(r'(?:sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)', disk.name):
+        for pattern, family in ((r'loop[0-9]+', 'loop'), (r'dm-[0-9]+', 'device-mapper'), (r'md[0-9]+', 'md')):
+            if re.fullmatch(pattern, disk.name):
+                return shape, family
+        return shape, 'unsupported-disk-family'
+    try:
+        with os.scandir(disk / 'slaves') as slaves:
+            return shape, 'stacked-device' if next(slaves, None) is not None else 'direct'
+    except (FileNotFoundError, NotADirectoryError):
+        return shape, 'missing-slaves'
+    except OSError:
+        return shape, 'slaves-unavailable'
+
+
 def verify_native_device(device):
-    path = (pathlib.Path('/sys/dev/block') / device).resolve(strict=True)
-    disk = path.parent if (path / 'partition').is_file() else path
-    require(re.fullmatch(r'(?:sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)', disk.name) and
-            (disk / 'slaves').is_dir() and not any((disk / 'slaves').iterdir()),
-            'backing mount is not on a supported direct runner block device')
+    _, reason = native_device(device)
+    require(reason == 'direct', f'backing mount is not on a supported direct runner block device ({reason})')
+
+
+OBSERVED_FILESYSTEMS = {'ext4', 'xfs', 'btrfs', 'tmpfs', 'overlay'}
+
+
+def observe_directory(raw, kind, rows, devices, mounts):
+    path = pathlib.Path(raw)
+    parts = path.parts
+    require(raw and path.is_absolute() and str(path) == raw and 2 <= len(parts) <= 32 and parts[0] == '/'
+            and '..' not in parts and len(raw) <= 512 and raw.isascii() and raw.isprintable(), 'path-invalid')
+    fd = open_directory('/')
+    walked = pathlib.Path('/')
+    uid = os.geteuid()
+    try:
+        for index, part in enumerate(parts):
+            if index:
+                walked /= part
+                require(not any(row[3] == walked and row[6] not in OBSERVED_FILESYSTEMS for row in rows),
+                        'mount-filesystem-unavailable')
+                child = open_directory(part, fd)
+                os.close(fd)
+                fd = child
+            node = os.fstat(fd)
+            owners = (0, uid) if walked != pathlib.Path('/tmp') else (0,)
+            if kind == 'runner_temp' and walked == path and walked != pathlib.Path('/tmp'):
+                owners = (uid,)
+            sticky_tmp = walked == pathlib.Path('/tmp') and node.st_mode & stat.S_ISVTX
+            require(node.st_uid in owners and (not node.st_mode & 0o022 or sticky_tmp), 'path-untrusted')
+            mount_id = fd_mount_id(fd)
+            matches = [row for row in rows if row[0] == mount_id]
+            require(len(matches) == 1 and matches[0][1] == device_name(node.st_dev), 'mount-identity-unavailable')
+            _, device, root, point, options, propagation, filesystem, _ = matches[0]
+            require(filesystem in OBSERVED_FILESYSTEMS and (point == walked or point in walked.parents),
+                    'mount-filesystem-unavailable')
+        if kind == 'resource':
+            require(point == path, 'resource-not-mounted')
+        fs = os.fstatvfs(fd)
+        shape, reason = native_device(device)
+        access = os.access('.', os.W_OK | os.X_OK, dir_fd=fd, effective_ids=True)
+        sample_runroot = path / 'dpvm-00000000/overhead/runroot'
+        return {'status': 'observed', 'fs': filesystem, 'root': 'whole' if root == pathlib.Path('/') else 'subtree',
+                'mount_mode': 'rw' if 'rw' in options and not fs.f_flag & os.ST_RDONLY else 'ro',
+                'propagation': 'shared' if any(flag.startswith('shared:') for flag in propagation) else 'other' if propagation else 'private',
+                'access': 'writable' if access else 'denied', 'runroot': 'fits' if len(os.fsencode(sample_runroot)) <= 50 else 'long',
+                'device_shape': shape, 'device': reason, 'device_group': devices.setdefault(device, len(devices) + 1),
+                'mount_group': mounts.setdefault(mount_id, len(mounts) + 1),
+                'free': 'meets' if fs.f_bavail * fs.f_frsize >= INITIAL_PARENT_FREE else 'below',
+                'inodes': 'meets' if fs.f_favail >= PARENT_FREE_INODES else 'below'}
+    finally:
+        os.close(fd)
+
+
+def hosted_storage(runner_temp):
+    rows = mount_table()
+    devices, mounts = {}, {}
+    report = {'status': 'observation'}
+    for kind, raw in (('scratch', '/tmp'), ('runner_temp', runner_temp), ('resource', '/mnt')):
+        try:
+            if kind == 'resource':
+                require(sum(row[3] == pathlib.Path(raw) for row in rows) == 1, 'resource-not-mounted')
+            report[kind] = observe_directory(raw, kind, rows, devices, mounts)
+        except StorageBlocked as error:
+            reason = str(error)
+            report[kind] = {'status': 'unavailable', 'reason': reason if reason in
+                            ('path-invalid', 'path-untrusted', 'mount-filesystem-unavailable',
+                             'mount-identity-unavailable', 'resource-not-mounted') else 'metadata-unavailable'}
+        except (OSError, ValueError):
+            report[kind] = {'status': 'unavailable', 'reason': 'metadata-unavailable'}
+    return report
+
+
+def print_hosted_storage():
+    try:
+        encoded = json.dumps(hosted_storage(os.environ.get('RUNNER_TEMP', '')), sort_keys=True, separators=(',', ':'))
+        require(len(encoded) < 2048, 'observation-overflow')
+    except (OSError, ValueError):
+        encoded = '{"status":"unavailable","reason":"inventory-unavailable"}'
+    print(encoded)
 
 
 class Volume:
@@ -260,7 +359,8 @@ class KernelStorage:
             os.close(fd)
         free = fs.f_bavail * fs.f_frsize
         if reserve:
-            require(free >= HOST_RESERVE + pending and fs.f_favail >= 4, 'physical backing or host recovery reserve insufficient')
+            require(free >= HOST_RESERVE + pending and fs.f_favail >= PARENT_FREE_INODES,
+                    'physical backing or host recovery reserve insufficient')
         return free
 
     def configure(self):
@@ -331,6 +431,9 @@ def stop_namespace_children(expected_namespace):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3 or sys.argv[1] != 'stop-children':
+    if sys.argv[1:] == ['observe-hosted']:
+        print_hosted_storage()
+    elif len(sys.argv) == 3 and sys.argv[1] == 'stop-children':
+        stop_namespace_children(sys.argv[2])
+    else:
         raise SystemExit(2)
-    stop_namespace_children(sys.argv[2])
