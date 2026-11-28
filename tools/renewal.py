@@ -124,6 +124,9 @@ def checked_release(value):
         if name == 'maintenance-agent' and 'platform_sha256' in component:
             fields += ' platform_sha256'
             digest(component['platform_sha256'])
+        if agent and 'codex_toolset_sha256' in component:
+            fields += ' codex_toolset_sha256'
+            digest(component['codex_toolset_sha256'])
         protocol.fields(component, fields)
         protocol.digest(component['source_revision'], 40)
         digest(component['config_sha256'])
@@ -131,6 +134,8 @@ def checked_release(value):
         if agent:
             require(type(component['codex_version']) is str and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', component['codex_version']),
                     'release does not name a stable Codex version')
+    require(components['maintenance-agent'].get('codex_toolset_sha256') == components['development-agent'].get('codex_toolset_sha256'),
+            'release agents disagree on their signed Codex toolset')
     require(value['config_sha256'] == components['host']['config_sha256'], 'host release configuration mismatch')
     return value
 

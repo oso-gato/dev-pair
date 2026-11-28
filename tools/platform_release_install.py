@@ -811,7 +811,8 @@ def approved_maintenance_selection(stage, index, base, intake_sha, site_sha, sit
         row = index['components']['maintenance-agent']
         require(plan['maintenance_context_sha256'] == row['context_sha256'] and
                 component['artifact_sha256'] == row['oci_config_sha256'] and
-                component['source_revision'] == index['source_sha'] and component['codex_version'] == row['codex_version'],
+                component['source_revision'] == index['source_sha'] and component['codex_version'] == row['codex_version'] and
+                component.get('codex_toolset_sha256') == row.get('codex_toolset_sha256'),
                 'local release plan differs from approved portable maintenance evidence')
         matching.append(reference)
     require(matching, 'maintenance image is not selected by an exact approved local release')

@@ -247,6 +247,12 @@ class PublicInputsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'toolset payload inventory'):
             inputs.validate_manifest(bad)
         bad = copy.deepcopy(record)
+        for name in ('dev-pair/source-extra-1', 'dev-pair/source-extra-2'):
+            bad['files'].append({'path': name, 'bytes': inputs.SOURCE_LIMIT // 2, 'sha256': 'b' * 64})
+        bad['files'].sort(key=lambda row: row['path'])
+        with self.assertRaisesRegex(ValueError, 'source checkout exceeds source limit'):
+            inputs.validate_manifest(bad)
+        bad = copy.deepcopy(record)
         bad['version'] = 3
         with self.assertRaisesRegex(ValueError, 'version and tooling profile differ'):
             inputs.validate_manifest(bad)

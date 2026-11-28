@@ -218,7 +218,7 @@ def resolve_paired(opener, row, tag, version, source, work, stage, approved_sour
     return record
 
 
-def resolve(output, approved_source, cache=None):
+def resolve(output, approved_source, cache=None, *, seconds_limit=RESOLVER_SECONDS):
     release.source_checkout(release.SOURCE, hex_id(approved_source, 40))
     require(shutil.disk_usage(output.parent).free >= ci.HOST_RESERVE + public.WORK_LIMIT,
             'official tooling resolver allocation is below its workspace reserve')
@@ -227,8 +227,9 @@ def resolve(output, approved_source, cache=None):
         require(cache.is_absolute() and cache.resolve(strict=True) == cache and node.st_uid == os.getuid() and
                 stat.S_ISDIR(node.st_mode) and not node.st_mode & 0o022, 'public tooling cache must be owned and protected')
     opener = urllib.request.build_opener(OfficialHTTPS())
-    end = time.monotonic() + RESOLVER_SECONDS
-    with ci.deadline(RESOLVER_SECONDS), release.output_directory(output) as stage:
+    require(type(seconds_limit) is int and 0 < seconds_limit <= RESOLVER_SECONDS, 'invalid tooling resolver budget')
+    end = time.monotonic() + seconds_limit
+    with ci.deadline(seconds_limit), release.output_directory(output) as stage:
         work = stage / 'verify'
         work.mkdir()
         (work / 'home').mkdir()

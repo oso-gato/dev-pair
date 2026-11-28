@@ -353,7 +353,7 @@ class PlatformReleaseTests(unittest.TestCase):
         self.assertNotIn('id-token:', text.split('  publish:\n', 1)[0])
         self.assertNotIn('pull_request', text)
         self.assertNotIn('secrets.', text)
-        self.assertEqual(text.count('retention-days: 1'), 3)
+        self.assertEqual(text.count('retention-days: 1'), 4)
         self.assertNotIn('platform_release', (ROOT / '.github/workflows/fedora-vm.yml').read_text())
 
     def test_latest_stable_gate_checks_real_upstream_release_shape(self):
@@ -363,6 +363,40 @@ class PlatformReleaseTests(unittest.TestCase):
         for field, value in (('draft', 0), ('prerelease', True), ('tag_name', 'rust-v1.0.0-beta.1'), ('html_url', 'https://example.invalid')):
             with self.assertRaises(protocol.Blocked):
                 publisher.stable_version(protocol.canonical({**raw, field: value}))
+
+    def test_full_admission_uses_exact_reviewed_pair_and_counts_the_tooling_cache(self):
+        public = publisher.public_inputs
+        profile = public.codex_toolset
+        reviewed = {'schema': 2, 'kind': 'dev-pair-verified-codex-toolset-proposal', 'reviewed_source_sha': self.source,
+                    'toolset': profile.qualified(),
+                    'assets': {name: {'bytes': row[2], 'sha256': row[3]} for name, row in profile.ASSETS.items()},
+                    'verification_sha256': {'codex': 'a' * 64, profile.COMPANION: 'b' * 64}, 'cached_assets': []}
+        output, tooling = self.root / 'env-output', self.root / 'full-tooling'
+        output.touch()
+        wanted = publisher.TRANSPORT_BUDGET + refresh.TOOLING_CACHE_BUDGET
+        env = self.for_push(PREVIOUS='initial', ARTIFACT_BYTES=str(wanted), GITHUB_OUTPUT=str(output))
+        with (mock.patch.dict(os.environ, env, clear=True), mock.patch.object(publisher, 'source_checkout'),
+              mock.patch.object(publisher, 'official_version', return_value=profile.VERSION) as upstream,
+              mock.patch.object(refresh, 'resolve', return_value=reviewed) as resolver):
+            publisher.admit(self.source, tooling)
+            resolver.assert_called_once_with(tooling, self.source, seconds_limit=220)
+            self.assertIn('paired-tooling=true', output.read_text())
+            resolver.reset_mock()
+            os.environ['ARTIFACT_BYTES'] = str(wanted - 1)
+            with self.assertRaisesRegex(protocol.Blocked, 'quota does not cover'):
+                publisher.admit(self.source, tooling)
+            os.environ['ARTIFACT_BYTES'] = str(wanted)
+            upstream.return_value = '0.173.0'
+            with self.assertRaisesRegex(protocol.Blocked, 'review the signed full platform tooling'):
+                publisher.admit(self.source, tooling)
+            resolver.assert_not_called()
+        selected = publisher.tooling_row(reviewed)
+        for agent, flags in ((False, {}), (True, {'site_chain': True, 'base': 'c' * 64})):
+            output = self.root / f'unqualified-{agent}'
+            with self.assertRaisesRegex(protocol.Blocked, 'awaits both protected stock role qualification receipts'):
+                publisher.assemble(self.root, output, self.source, 123, None if agent else 'initial', wanted,
+                                   agent=agent, tooling=selected, **flags)
+            self.assertFalse(output.exists())
 
     def test_refresh_admits_only_exact_fixed_schedule_or_dispatch_for_both_agents(self):
         env = self.for_push(GITHUB_EVENT_NAME='schedule',

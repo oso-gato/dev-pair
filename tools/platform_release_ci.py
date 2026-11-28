@@ -24,7 +24,7 @@ import platform_release as release
 from platform_release_protocol import ARCHIVE_LIMIT, GIB, ROLES, Blocked, canonical, file_hash, hex_id, require, seconds, receive_frame
 
 REPO = Path(__file__).resolve().parent.parent
-RUN_ENV = (*ci.RUNNER_ENV, 'GITHUB_SHA', 'GITHUB_REF', 'GITHUB_REF_PROTECTED', 'GITHUB_WORKFLOW_REF')
+RUN_ENV = (*ci.RUNNER_ENV, 'GITHUB_SHA', 'GITHUB_REF', 'GITHUB_REF_PROTECTED', 'GITHUB_WORKFLOW_REF', 'PAIRED_PLATFORM_TOOLING')
 EXPORT_VOLUME = 3 * GIB
 OUTER_SECONDS = 1200
 EVENT_LIMIT = 25 * 1024 ** 2
@@ -400,9 +400,16 @@ def entered(source, role, parent, *, rpm_cache=None):
     require(runner.is_absolute(), 'standard runner temporary directory unavailable')
     final = runner / ('platform-' + role + '-' + source)
     root = ci.scratch_root(str(runner))
-    export = Export(role, final, runner / 'agent-tooling' if refresh else None)
+    paired_platform = os.environ.get('PAIRED_PLATFORM_TOOLING', 'false')
+    require(paired_platform in ('false', 'true') and not (refresh and paired_platform == 'true'),
+            'invalid full platform tooling approval')
+    full_tooling = paired_platform == 'true' and role in ci.SCENARIOS
+    cache = runner / 'agent-tooling' if refresh else runner / 'full-tooling' if full_tooling else None
+    export = Export(role, final, cache)
     if refresh:
         ci.public.tooling_record(export.tooling, source)
+    elif full_tooling:
+        release.reviewed_full_tooling(export.tooling, source)
     probe = ci.Probe(source, root, role if role in ci.SCENARIOS else 'maintenance', release=export)
     if role == 'devbox':
         probe.storage = OuterStorage(root, probe.privileged)

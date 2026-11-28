@@ -25,7 +25,7 @@ OBSERVATION_SECONDS = 300
 NIGHT_LENGTH = timedelta(hours=5, minutes=15, seconds=30)
 NIGHT_TERMINAL = {'publisher-failed', 'missed-publication', 'missed-observation', 'publication-expired',
                   'observation-unavailable', 'queued', 'no-new-image', 'rejected'}
-TOOL_FIELDS = ('codex_version', 'codex_source_sha', 'codex_sha256')
+TOOL_FIELDS = ('codex_version', 'codex_source_sha', 'codex_sha256', 'codex_toolset_sha256')
 BINDING_FIELDS = {'schema', 'release_sha256', 'platform_sha256', 'base_platform_sha256',
                   'site_config_sha256', 'plan_sha256', 'intake_sha256'}
 
@@ -160,8 +160,10 @@ def eligible(candidate, binding, previous):
     before, after = (stable_version(row['codex_version']) for row in (old, new))
     require(after >= before, 'agent publisher attempts to roll back the stable tooling version')
     if before == after:
-        require(all(old[key] == new[key] for key in TOOL_FIELDS),
+        require(all(old.get(key) == new.get(key) for key in TOOL_FIELDS),
                 'the upstream signing source or executable changed at the same stable version')
+    if 'codex_toolset_sha256' in old:
+        require('codex_toolset_sha256' in new, 'publisher drops the selected signed tooling profile')
     images = ('maintenance-agent', 'development-agent')
     changes = [index['components'][role]['oci_manifest_sha256'] != previous['components'][role]['oci_manifest_sha256']
                for role in images]

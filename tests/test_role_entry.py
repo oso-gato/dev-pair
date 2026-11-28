@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from role_entry_stock import Backend, RoleServer, digest, stage
+import codex_toolset
 import gptbox
 import gptbox_runtime as runtime
 
@@ -47,6 +48,52 @@ class RoleRequestTests(unittest.TestCase):
             self.assertEqual((actual['model'], actual['effort']), (model, effort))
             self.assertEqual(digest(prompt), self.selection['prompt_sha256'])
             self.assertEqual(key, runtime.OFFLINE_KEY.decode())
+
+    def test_sealed_toolset_applies_fixed_standard_profile_to_start_and_resume(self):
+        image = {'toolset': codex_toolset.qualified()}
+        self.selection.update(model='gpt-6.2-sol', effort='high')
+        request, _, _ = self.request()
+        args = runtime.codex_tooling_args(request, image)
+        self.assertEqual(args, ('-c', 'model_catalog_json="/opt/dev-pair/share/standard-model-catalog.json"',
+                                '-c', 'agents.enabled=false', '-c', 'features.multi_agent_v2=false'))
+        prior = {**request, 'action': 'resume', 'session_uuid': '01234567-89ab-4def-8101-23456789abcd'}
+        start = runtime.job_codex_argv({**request, 'action': 'start'}, 19160, args)
+        resume = runtime.job_codex_argv(prior, 19160, args)
+        self.assertEqual(resume[:-3], start[:-1])
+        self.assertEqual(resume[-3:], ['resume', prior['session_uuid'], '-'])
+        self.assertLess(start.index(args[1]), start.index('exec'))
+        self.assertEqual(runtime.codex_tooling_args(prior, {}), ())
+        with self.assertRaisesRegex(RuntimeError, 'effort differs'):
+            runtime.codex_tooling_args({**prior, 'effort': 'medium'}, image)
+
+    def test_sealed_toolset_rejects_missing_companion_writable_catalog_and_loader_shadow(self):
+        spec = codex_toolset.qualified()
+        metadata = {'toolset': spec, 'files': {str(runtime.CODEX): spec['binary']['sha256'],
+                    str(runtime.CODEX_COMPANION): spec['companion']['sha256'],
+                    str(runtime.CODEX_CATALOG): spec['catalog']['derived']['sha256'],
+                    '/usr/bin/distrobox-init': 'a' * 64, str(runtime.BASE / 'runtime.py'): 'b' * 64}}
+        nodes = {
+            runtime.CODEX: SimpleNamespace(st_mode=0o100555, st_uid=0, st_nlink=1, st_size=spec['binary']['bytes']),
+            runtime.CODEX_COMPANION: SimpleNamespace(st_mode=0o100555, st_uid=0, st_nlink=1, st_size=spec['companion']['bytes']),
+            runtime.CODEX_CATALOG: SimpleNamespace(st_mode=0o100444, st_uid=0, st_nlink=1,
+                                                   st_size=spec['catalog']['derived']['bytes']),
+        }
+
+        def lstat(path):
+            return nodes.get(path, SimpleNamespace(st_mode=0o040755, st_uid=0))
+
+        with (patch.object(Path, 'lstat', lstat), patch.object(os.path, 'lexists', return_value=False) as exists):
+            runtime.verify_toolset(metadata)
+            nodes[runtime.CODEX_CATALOG].st_mode = 0o100644
+            with self.assertRaisesRegex(RuntimeError, 'toolset identity differs'):
+                runtime.verify_toolset(metadata)
+            nodes[runtime.CODEX_CATALOG].st_mode = 0o100444
+            del metadata['files'][str(runtime.CODEX_COMPANION)]
+            with self.assertRaisesRegex(RuntimeError, 'sealed Codex file layout'):
+                runtime.verify_toolset(metadata)
+            exists.return_value = True
+            with self.assertRaisesRegex(RuntimeError, 'packaged Codex resource'):
+                runtime.verify_toolset(metadata)
 
     def test_rejects_cross_role_external_transport_and_writable_configuration(self):
         with self.assertRaisesRegex(RuntimeError, 'role or standards'):

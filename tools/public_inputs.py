@@ -698,6 +698,7 @@ def validate_manifest(obj):
     require(type(obj['files']) is list and 1 <= len(obj['files']) <= FILE_LIMIT, 'invalid payload inventory')
     names = []
     total = 0
+    source_sizes = dict.fromkeys(('dev-pair', 'distrobox'), 0)
     for item in obj['files']:
         keys(item, 'path bytes sha256')
         path = safe_path(item['path'])
@@ -709,7 +710,10 @@ def validate_manifest(obj):
                 re.fullmatch('[0-9a-f]{64}', item['sha256']), 'invalid file identity/size')
         names.append(item['path'])
         total += item['bytes']
+        if paired and path.parts[0] in source_sizes:
+            source_sizes[path.parts[0]] += item['bytes']
     require(names == sorted(set(names)) and total <= expansion_limit, 'duplicate/unsorted/oversized payload inventory')
+    require(all(size <= SOURCE_LIMIT for size in source_sizes.values()), 'payload source checkout exceeds source limit')
     required = {'context/' + name for name in ('inputs.json', 'codex', 'candidate.json', 'Containerfile', *fedora_oci.FILES)}
     required |= {'evidence/codex.sigstore', 'evidence/cosign-verification.txt', 'evidence/verification-receipt.json', 'evidence/fedora-verification.json'}
     if refreshed:

@@ -25,6 +25,7 @@ jobs:
     outputs:
       previous: ${{ steps.site.outputs.previous }}
       artifact-bytes: ${{ steps.site.outputs.artifact-bytes }}
+      paired-tooling: ${{ steps.site.outputs.paired-tooling }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -37,7 +38,15 @@ jobs:
         env:
           PREVIOUS: ${{ vars.PLATFORM_PREVIOUS_SHA256 }}
           ARTIFACT_BYTES: ${{ vars.PLATFORM_ARTIFACT_BYTES }}
-        run: python3 -B tools/platform_release.py admit --source "$GITHUB_SHA"
+        run: python3 -B tools/platform_release.py admit --source "$GITHUB_SHA" --tooling-output "$RUNNER_TEMP/full-tooling"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.site.outputs.paired-tooling == 'true'
+        with:
+          name: full-tooling-${{ github.sha }}
+          path: ${{ runner.temp }}/full-tooling/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
 
   image:
     needs: admit
@@ -55,9 +64,15 @@ jobs:
           persist-credentials: false
           submodules: false
           lfs: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.admit.outputs.paired-tooling == 'true' && matrix.role != 'devbox'
+        with:
+          name: full-tooling-${{ github.sha }}
+          path: ${{ runner.temp }}/full-tooling
       - name: Build and verify one exact OCI artifact
         env:
           ROLE: ${{ matrix.role }}
+          PAIRED_PLATFORM_TOOLING: ${{ needs.admit.outputs.paired-tooling }}
         run: python3 -B tools/platform_release_ci.py "$ROLE" --source "$GITHUB_SHA"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -114,14 +129,25 @@ jobs:
         with:
           pattern: platform-*-${{ github.sha }}
           path: ${{ runner.temp }}/platform-parts
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.admit.outputs.paired-tooling == 'true'
+        with:
+          name: full-tooling-${{ github.sha }}
+          path: ${{ runner.temp }}/full-tooling
       - name: Verify all parts and assemble the portable release index
         env:
           PREVIOUS: ${{ needs.admit.outputs.previous }}
           ARTIFACT_BYTES: ${{ needs.admit.outputs.artifact-bytes }}
+          PAIRED_PLATFORM_TOOLING: ${{ needs.admit.outputs.paired-tooling }}
         run: |
+          set -euo pipefail
+          tooling=()
+          if [[ "${PAIRED_PLATFORM_TOOLING:-false}" == true ]]; then
+            tooling=(--refresh-tooling "$RUNNER_TEMP/full-tooling/tooling.json")
+          fi
           python3 -B tools/platform_release.py assemble --source "$GITHUB_SHA" \
             --input "$RUNNER_TEMP/platform-parts" --output "$RUNNER_TEMP/platform-subjects-$GITHUB_SHA" \
-            --run-id "$GITHUB_RUN_ID" --previous "$PREVIOUS" --approved-artifact-bytes "$ARTIFACT_BYTES"
+            --run-id "$GITHUB_RUN_ID" --previous "$PREVIOUS" --approved-artifact-bytes "$ARTIFACT_BYTES" "${tooling[@]}"
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: ${{ runner.temp }}/platform-subjects-${{ github.sha }}/platform.json

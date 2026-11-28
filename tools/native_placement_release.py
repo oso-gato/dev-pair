@@ -96,6 +96,8 @@ def stage_source(producer, base_root, base_index):
     required = ('tools/native_placements.py', 'tools/native_placement_release.py', 'tools/platform_release.py',
                 'tools/platform_release_protocol.py', 'tools/platform_release_install.py', 'tools/bootstrap.py',
                 'tools/gptbox.py', 'tools/fedora_oci.py', 'tools/fedora_rpm_cache.py', 'tools/native_io.py', *n.ENTRY_FILES)
+    if 'tools/codex_toolset.py' in files:
+        required += ('tools/codex_toolset.py',)
     staged = {}
     for name in required:
         raw = producer.protected_bytes(n.SOURCE / name, 4 * 1024 ** 2)
@@ -252,6 +254,17 @@ def verify_inner(item, end):
               and inputs['context_sha256'] == item.inner['context_sha256'] and inputs['distrobox_sha'] == db.DISTROBOX
               and inputs['files']['/opt/dev-pair/bin/codex'] == item.tooling['codex_sha256'],
               'immutable development inputs do not bind protected role and tooling')
+    if 'codex_toolset_sha256' in item.tooling:
+        from gptbox import toolset_identity, toolset_image_files
+
+        toolset = inputs['toolset']
+        n.require(toolset_identity(toolset) == item.tooling['codex_toolset_sha256']
+                  and toolset['binary']['sha256'] == item.tooling['codex_sha256']
+                  and toolset['version'] == item.tooling['codex_version']
+                  and all(inputs['files'].get(name) == value for name, value in toolset_image_files(toolset).items()),
+                  'immutable development inputs differ from the admitted signed toolset')
+    else:
+        n.require('toolset' not in inputs, 'legacy development image has undeclared signed tooling')
 
 
 def previous_installed(producer, item):

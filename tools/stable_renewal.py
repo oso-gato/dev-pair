@@ -74,7 +74,8 @@ def local_binding(resolver, reference, site_hash):
         artifact = published['bundle_manifest_sha256'] if name == 'host' else published['oci_config_sha256']
         r.require((selected['source_revision'], selected['artifact_sha256']) == (published['source_sha'], artifact) and
                   (name == 'host' or selected['config_sha256'] == published['context_sha256']) and
-                  (name not in r.SCOPE_COMPONENTS['agent'] or selected['codex_version'] == published['codex_version']),
+                  (name not in r.SCOPE_COMPONENTS['agent'] or (selected['codex_version'] == published['codex_version'] and
+                      selected.get('codex_toolset_sha256') == published.get('codex_toolset_sha256'))),
                   'local stable component differs from its signed portable identity')
     r.require(release['components']['maintenance-agent'].get('platform_sha256') == directory.name,
               'stable release lacks the exact historical maintenance admission')

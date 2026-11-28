@@ -1630,7 +1630,8 @@ class Live:
             portable = rows[role]
             require((component['source_revision'], component['config_sha256'], component['artifact_sha256']) ==
                     (portable['source_sha'], portable['context_sha256'], portable['oci_config_sha256']) and
-                    (role == 'devbox' or component['codex_version'] == portable['codex_version']),
+                    (role == 'devbox' or (component['codex_version'] == portable['codex_version'] and
+                        component.get('codex_toolset_sha256') == portable.get('codex_toolset_sha256'))),
                     'selected role release differs from the exact portable artifact')
         require(release['components']['maintenance-agent']['platform_sha256'] == binding['platform_sha256'],
                 'maintenance launch lacks the exact selected portable scope')

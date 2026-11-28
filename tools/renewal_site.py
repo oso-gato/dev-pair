@@ -279,6 +279,8 @@ def build_selection(index, base, site, installed, inner, platform, previous=None
                               'artifact_sha256': value['oci_config_sha256']}
             if name in r.SCOPE_COMPONENTS['agent']:
                 selected[name]['codex_version'] = value['codex_version']
+                if 'codex_toolset_sha256' in value:
+                    selected[name]['codex_toolset_sha256'] = value['codex_toolset_sha256']
             if name == 'maintenance-agent':
                 selected[name]['platform_sha256'] = platform
     if previous is not None:

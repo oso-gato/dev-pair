@@ -1208,12 +1208,15 @@ def storage_public_projection(state_root,expected,source):
 
 def validate_full_candidate(record,expected,source):
     keys=set('schema kind source_sha context_sha256 standards_sha base_image codex_sha256 distrobox_sha init_sha256 runtime_sha256 inputs_sha256 recipe_sha256 platform distrobox_assembled runtime_validated image_id fedora_base'.split())
+    if 'codex_toolset_sha256' in expected:
+        keys.add('codex_toolset_sha256')
     require(type(record) is dict and set(record)==keys and type(record['schema']) is int and record['schema']==1 and
         record['kind']=='full-adapter-candidate' and record['source_sha']==expected['source_sha'] and record['context_sha256']==expected['context_sha256'] and
         record['standards_sha']==expected['standards_sha'] and record['codex_sha256']==expected['codex_sha256'] and record['distrobox_sha']==expected['distrobox_sha'] and
         record['platform']=={'os':'linux','architecture':'amd64'} and record['distrobox_assembled'] is False and record['runtime_validated'] is False and
         all(type(record[k]) is str and re.fullmatch('[0-9a-f]{64}',record[k]) for k in ('image_id','init_sha256','runtime_sha256','inputs_sha256','recipe_sha256')) and
-        record['runtime_sha256']==digest(source/'tools/gptbox_runtime.py'),'Full candidate completion mismatch')
+        record['runtime_sha256']==digest(source/'tools/gptbox_runtime.py') and
+        record.get('codex_toolset_sha256') == expected.get('codex_toolset_sha256'), 'Full candidate completion mismatch')
     spec=importlib.util.spec_from_file_location('public_full_candidate_oci',source/'tools/fedora_oci.py')
     module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
     require(record['base_image']==module.IMAGE,'Full candidate signed base mismatch');module.validate_import_proof(record['fedora_base'])
@@ -1259,6 +1262,7 @@ def image_evidence(expected, projection, state_root, source, end, logical_observ
         require(row['Id'].removeprefix('sha256:') == identity and row.get('Architecture') == 'amd64' and row.get('Os') == 'linux' and
                 labels.get('dev-pair.context') == expected['context_sha256'] and labels.get('org.opencontainers.image.revision') == expected['source_sha'],
                 'Actual engine image identity/source mismatch')
+        require(labels.get('dev-pair.codex.toolset') == expected.get('codex_toolset_sha256'), 'Actual engine image tooling profile mismatch')
         if index == 0:
             require(labels.get('dev-pair.role') == 'maintenance' and labels.get('dev-pair.standards') == expected['standards_sha'] and
                     labels.get('dev-pair.codex.version') == expected.get('codex_version', '0.169.0'), 'Actual prerequisite image labels mismatch')
