@@ -173,6 +173,7 @@ def eligible(candidate, binding, previous):
 
 
 def reviewed_proposal(intake, inventory, source, run, end):
+    require(type(inventory.get('total_count')) is int, 'invalid proposal artifact inventory count')
     if inventory.get('total_count') != 1:
         return False
     rows = inventory.get('artifacts')
@@ -183,15 +184,17 @@ def reviewed_proposal(intake, inventory, source, run, end):
             and type(row.get('expired')) is bool and type(row.get('digest')) is str
             and re.fullmatch(r'sha256:[0-9a-f]{64}', row['digest']) and type(row.get('size_in_bytes')) is int
             and 0 < row['size_in_bytes'] <= maximum, 'invalid scoped proposal cache')
-    jobs = intake.read_api(f'actions/runs/{run}/jobs?filter=latest&per_page=8', end)
+    jobs = intake.read_api(f'actions/runs/{run}/attempts/1/jobs?per_page=8', end)
     records = jobs.get('jobs')
-    require(type(records) is list and jobs.get('total_count') == len(records) and 3 <= len(records) <= 4,
+    require(type(records) is list and type(jobs.get('total_count')) is int
+            and jobs['total_count'] == len(records) and 3 <= len(records) <= 4,
             'invalid proposal job inventory')
     observed = {}
     for item in records:
         require(type(item) is dict and type(item.get('name')) is str and item['name'] not in observed
-                and type(item.get('run_id')) is int and item['run_id'] == run and type(item.get('run_attempt')) is int
-                and item['run_attempt'] == 1 and item.get('head_sha') == source and item.get('status') == 'completed',
+                and type(item.get('run_id')) is int and item['run_id'] == run and item.get('head_sha') == source
+                and ('run_attempt' not in item or type(item['run_attempt']) is int and item['run_attempt'] == 1)
+                and item.get('status') == 'completed',
                 'proposal job differs from the verified first publisher run')
         observed[item['name']] = item.get('conclusion')
     shared = {'resolve': 'success', 'publish': 'skipped'}
@@ -286,12 +289,16 @@ class Site:
         source, runs = self.publisher(window, end)
         if not runs:
             return Publication('awaiting-publication', None)
-        _, run, status, conclusion = runs[0]
+        created, run, status, conclusion = runs[0]
         if status != 'completed':
             return Publication('publisher-running', run)
         if conclusion != 'success':
             return Publication('publisher-failed', run)
-        f.checked_run(f.read_api(f'actions/runs/{run}', end), source, run, True)
+        details = f.read_api(f'actions/runs/{run}', end)
+        require(publisher_run_in_scope(details, source, window[2])
+                and publisher_run(details) == (created, run, status, conclusion) and details['run_attempt'] == 1,
+                'protected publisher listing and details differ')
+        f.checked_run(details, source, run, True)
         inventory = f.read_api(f'actions/runs/{run}/artifacts?per_page=100', end)
         if reviewed_proposal(f, inventory, source, run, end):
             return Publication('proposal-only', run, source)

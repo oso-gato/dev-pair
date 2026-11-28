@@ -160,14 +160,15 @@ class AgentBridgeTests(unittest.TestCase):
                 return {'name': name, 'conclusion': conclusion, 'status': 'completed',
                         'run_id': 42, 'run_attempt': 1, 'head_sha': SOURCE}
             jobs = {'total_count': 3, 'jobs': [job('resolve', 'success'), job('agent', 'skipped'), job('publish', 'skipped')]}
+            detail = run_row(42, timestamp(27, 19))
 
             def api(endpoint, _end):
-                if endpoint.endswith('jobs?filter=latest&per_page=8'):
+                if endpoint.endswith('attempts/1/jobs?per_page=8'):
                     return jobs
                 if endpoint.endswith('artifacts?per_page=100'):
                     return inventory
                 self.assertEqual(endpoint, 'actions/runs/42')
-                return run_row(42, timestamp(27, 19))
+                return detail
 
             download = mock.Mock(side_effect=AssertionError('proposal must not fetch a release subject'))
             site.intake = SimpleNamespace(release=intake.release, ZIP_OVERHEAD=intake.ZIP_OVERHEAD,
@@ -182,6 +183,28 @@ class AgentBridgeTests(unittest.TestCase):
             self.assertFalse(site.offer.exists())
             self.assertEqual(site.trace, [])
             download.assert_not_called()
+            del jobs['jobs'][1]['run_attempt']
+            self.assertEqual(site.nightly(now), result)
+            for bad in (True, 1.0, 2):
+                jobs['jobs'][1]['run_attempt'] = bad
+                with self.assertRaisesRegex(bridge.BridgeError, 'differs from the verified'):
+                    site.nightly(now)
+            del jobs['jobs'][1]['run_attempt']
+            for field, bad in (('event', 'workflow_dispatch'), ('created_at', '2026-11-27T00:00:00Z'), ('id', 42.0), ('run_attempt', True)):
+                old = detail[field]
+                detail[field] = bad
+                with self.assertRaises(bridge.BridgeError):
+                    site.nightly(now)
+                detail[field] = old
+            for count in (True, 1.0):
+                inventory['total_count'] = count
+                with self.assertRaisesRegex(bridge.BridgeError, 'inventory count'):
+                    site.nightly(now)
+            inventory['total_count'] = 1
+            jobs['total_count'] = 3.0
+            with self.assertRaisesRegex(bridge.BridgeError, 'invalid proposal job inventory'):
+                site.nightly(now)
+            jobs['total_count'] = 3
             jobs['jobs'][1]['conclusion'] = 'success'
             with self.assertRaisesRegex(bridge.BridgeError, 'did not intentionally skip'):
                 site.nightly(now)
