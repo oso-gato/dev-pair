@@ -40,6 +40,17 @@ host, storage and SELinux and can resume a checked relabel across setup reboots.
 The confined maintenance gptbox must complete both offline probe cycles before
 commissioning proceeds.
 
+If attended maintenance host preparation stops at `managed-storage/physical-byte-reserve`,
+`managed-storage/physical-btrfs-metadata-reserve`, or `managed-storage/physical-inode-reserve`,
+run `./day0.sh status` on the same verified launcher. The physical `/var/lib`
+report shows free space in MiB, alongside free Btrfs metadata in MiB or the
+free inode count. While initial host preparation is pending, `./day0.sh resume`
+on that launcher repeats the storage geometry check. That check can settle
+pending writes once when Btrfs metadata is low. If the indicated reserve
+remains too low, keep setup paused and use the independent provider recovery
+session to address the capacity shortage while preserving the enrolled backing
+file and ledger.
+
 During initial setup the installer scopes temporary SSH to the observed live
 peer when the hPanel terminal uses SSH. In a local hPanel console it displays a
 challenge. Open a second hPanel root terminal on the same VPS, run the displayed
