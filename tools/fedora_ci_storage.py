@@ -118,7 +118,7 @@ def native_device(device, sysfs=pathlib.Path('/sys/dev/block')):
 def verify_native_device(device):
     shape, reason = native_device(device)
     if (shape, reason) == ('disk', 'device-mapper'):
-        raise MapperParent('backing mount requires verified single linear mapper')
+        raise MapperParent('backing mount is not on a supported direct runner block device (device-mapper)')
     require(reason == 'direct', f'backing mount is not on a supported direct runner block device ({reason})')
 
 
@@ -225,7 +225,10 @@ def linear_geometry(device, status, sysfs=pathlib.Path('/sys/dev/block')):
             disk_size, leaf_size, physical_start, offset)
 
 
-def live_linear(device):
+def live_linear(device, owner, group):
+    sysfs = pathlib.Path('/sys/dev/block')
+    mapper = block_link(device, sysfs)
+    require(mapper.is_relative_to('/sys/devices') and native_device(device, sysfs) == ('disk', 'device-mapper'), 'topology')
     expected = fixed_scalar(pathlib.Path('/sys/class/misc/device-mapper/dev'), DEVNUM).decode()
     buffer = dm_request(device)
     try:
@@ -244,6 +247,10 @@ def live_linear(device):
                 os.close(fd)
         finally:
             os.close(directory)
+        os.setgroups([])
+        os.setresgid(group, group, group)
+        os.setresuid(owner, owner, owner)
+        require(os.getresuid() == (owner,)*3 and os.getresgid() == (group,)*3 and not os.getgroups(), 'lease')
         geometry = linear_geometry(device, dm_status(buffer, device))
         return hashlib.sha256(json.dumps(geometry, separators=(',', ':')).encode()).hexdigest()
     finally:
@@ -272,11 +279,10 @@ def linear_controller(source):
             and init[:2] == ['/usr/bin/python3', '-B'], 'lease')
     script = pathlib.Path(init[2])
     options = dict(zip(init[3::2], init[4::2]))
-    scenario, release = options.get('--scenario'), options.get('--platform-release-role')
     require(script.is_absolute() and script.parts[-2:] == ('tools', 'fedora_ci.py')
             and len(options) == (len(init) - 3) // 2 and options.get('--expected-source') == source
-            and ((release is None and scenario in ('maintenance', 'development'))
-                 or (scenario is None and release in ('maintenance', 'development', 'devbox'))), 'lease')
+            and set(options) == {'--expected-source', '--scenario', '--namespace-parent'}
+            and options['--scenario'] in ('maintenance', 'development'), 'lease')
     ancestor = options.get('--namespace-parent', '')
     mount = os.readlink('/proc/self/ns/mnt')
     require(re.fullmatch(r'mnt:\[\d+\]', ancestor) and mount == os.readlink('/proc/1/ns/mnt') != ancestor
@@ -288,9 +294,9 @@ def linear_controller(source):
         with open(f'/proc/{pid}/stat', 'rb') as stream:
             fields = stream.read(4096).rsplit(b')', 1)[1].split()
         pid = int(fields[1])
-    owner = os.stat('/proc/1').st_uid
-    require(pid == 1 and owner > 0, 'lease')
-    return owner
+    init_node = os.stat('/proc/1')
+    require(pid == 1 and init_node.st_uid > 0 and init_node.st_gid > 0, 'lease')
+    return init_node.st_uid, init_node.st_gid
 
 
 def print_linear(lease, device, inode, mount, source):
@@ -299,7 +305,7 @@ def print_linear(lease, device, inode, mount, source):
         require(re.fullmatch(r'/tmp/dpvm-[a-z0-9_]{8}', lease) and re.fullmatch(r'[0-9]{1,20}', device)
                 and re.fullmatch(r'[1-9][0-9]{0,19}', inode) and re.fullmatch(r'[1-9][0-9]{0,19}', mount)
                 and re.fullmatch(r'[0-9a-f]{40}', source), 'lease')
-        owner = linear_controller(source)
+        owner, group = linear_controller(source)
         parent = open_directory('/tmp')
         try:
             node = os.fstat(parent)
@@ -308,9 +314,9 @@ def print_linear(lease, device, inode, mount, source):
             fd = open_directory(path.name, parent)
             try:
                 node = os.fstat(fd)
-                require(identity(node) == (int(device), int(inode)) and node.st_uid == owner
+                require(identity(node) == (int(device), int(inode)) and (node.st_uid, node.st_gid) == (owner, group)
                         and stat.S_IMODE(node.st_mode) == 0o700, 'lease')
-                fingerprint = live_linear(mapper_mount(fd, path, mount, mount_table()))
+                fingerprint = live_linear(mapper_mount(fd, path, mount, mount_table()), owner, group)
             finally:
                 os.close(fd)
         finally:
@@ -549,51 +555,65 @@ class KernelStorage:
         self.mapper_binding = None
         self.mapper_changed = False
 
-    def check_mapper(self, fd, mount, rows):
-        require(self.measure_mapper is not None, 'linear mapper verification is unavailable')
+    def check_mapper(self, fd, mount, rows, end):
+        require(not self.mapper_changed, 'linear mapper binding changed or no longer verified')
         mapper_mount(fd, self.lease, mount, rows)
         if self.mapper_fd is not None:
             require(identity(os.fstat(self.mapper_fd)) == self.lease_identity and fd_mount_id(self.mapper_fd) == mount,
                     'linear mapper lease changed')
-        binding = self.measure_mapper(self.lease, self.lease_identity, mount)
+        binding = self.measure_mapper(self.lease, self.lease_identity, mount, end)
         require(type(binding) is str and re.fullmatch(r'[0-9a-f]{64}', binding), 'linear mapper proof is unavailable')
         if self.mapper_fd is None:
             self.mapper_fd = os.dup(fd)
             self.mapper_binding = binding
         else:
-            self.mapper_changed |= binding != self.mapper_binding
-            require(not self.mapper_changed, 'linear mapper binding changed')
+            require(binding == self.mapper_binding, 'linear mapper binding changed')
 
     def close_mapper(self):
         if self.mapper_fd is not None:
             os.close(self.mapper_fd)
             self.mapper_fd = None
 
-    def parent_free(self, pending=0, *, rows=None, reserve=True):
-        fd = open_directory(self.lease)
+    def mounts(self):
         try:
-            node = os.fstat(fd)
-            require(identity(node) == self.lease_identity and node.st_uid == os.getuid() and not node.st_mode & 0o022,
-                    'owned backing directory identity changed')
-            mount_id = fd_mount_id(fd)
-            table = mount_table() if rows is None else rows
-            matches = [row for row in table if row[0] == mount_id]
-            require(len(matches) == 1 and matches[0][1] == device_name(node.st_dev) and matches[0][6] == 'ext4' and
-                    matches[0][2] == pathlib.Path('/') and not matches[0][5] and
-                    (self.parent_mount is None or mount_id == self.parent_mount),
-                    'physical backing requires a private native ext4 runner mount')
-            if self.parent_mount is None:
-                try:
-                    verify_native_device(matches[0][1])
-                except MapperParent:
-                    self.check_mapper(fd, mount_id, table)
-                self.parent_mount = mount_id
-            elif self.mapper_binding is not None:
-                require(self.mapper_fd is not None, 'linear mapper lease is closed')
-                self.check_mapper(fd, mount_id, table)
-            fs = os.fstatvfs(fd)
-        finally:
-            os.close(fd)
+            return mount_table()
+        except (OSError, ValueError):
+            if self.mapper_binding is not None:
+                self.mapper_changed = True
+            raise
+
+    def parent_free(self, pending=0, *, rows=None, reserve=True, end=None):
+        try:
+            fd = open_directory(self.lease)
+            try:
+                node = os.fstat(fd)
+                require(identity(node) == self.lease_identity and node.st_uid == os.getuid() and not node.st_mode & 0o022,
+                        'owned backing directory identity changed')
+                mount_id = fd_mount_id(fd)
+                table = self.mounts() if rows is None else rows
+                matches = [row for row in table if row[0] == mount_id]
+                require(len(matches) == 1 and matches[0][1] == device_name(node.st_dev) and matches[0][6] == 'ext4' and
+                        matches[0][2] == pathlib.Path('/') and not matches[0][5] and
+                        (self.parent_mount is None or mount_id == self.parent_mount),
+                        'physical backing requires a private native ext4 runner mount')
+                if self.parent_mount is None:
+                    try:
+                        verify_native_device(matches[0][1])
+                    except MapperParent:
+                        if self.measure_mapper is None:
+                            raise
+                        self.check_mapper(fd, mount_id, table, end)
+                    self.parent_mount = mount_id
+                elif self.mapper_binding is not None:
+                    require(self.mapper_fd is not None, 'linear mapper lease is closed')
+                    self.check_mapper(fd, mount_id, table, end)
+                fs = os.fstatvfs(fd)
+            finally:
+                os.close(fd)
+        except (OSError, ValueError):
+            if self.mapper_binding is not None:
+                self.mapper_changed = True
+            raise
         free = fs.f_bavail * fs.f_frsize
         if reserve:
             require(free >= HOST_RESERVE + pending and fs.f_favail >= PARENT_FREE_INODES,
@@ -610,18 +630,18 @@ class KernelStorage:
         result['initial_parent_free_bytes'] = initial_free
         return result
 
-    def observe(self):
-        rows = mount_table()
-        return {'parent_free_bytes': self.parent_free(rows=rows),
+    def observe(self, *, end=None):
+        rows = self.mounts()
+        return {'parent_free_bytes': self.parent_free(rows=rows, end=end),
                 **{volume.name: volume.observe(rows) for volume in self.volumes}}
 
     def verify_engine_mount(self):
-        rows = mount_table()
+        rows = self.mounts()
         self.parent_free(rows=rows, reserve=False)
         self.overhead.filesystem(rows)
 
     def release(self):
-        rows = mount_table()
+        rows = self.mounts()
         require(not any(row[3] == self.lease for row in rows), 'owned backing directory is covered by a mount')
         if self.started:
             self.parent_free(rows=rows, reserve=False)
@@ -629,7 +649,7 @@ class KernelStorage:
                 if position and self.mapper_fd is not None:
                     self.parent_free(reserve=False)
                 volume.release()
-        require(not any(row[3] == self.lease or self.lease in row[3].parents for row in mount_table()),
+        require(not any(row[3] == self.lease or self.lease in row[3].parents for row in self.mounts()),
                 'owned backing directory still contains active mounts')
 
 

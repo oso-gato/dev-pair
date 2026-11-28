@@ -770,7 +770,7 @@ class Probe:
         info = root.lstat()
         require(stat.S_ISDIR(info.st_mode) and not root.is_symlink() and info.st_uid == os.getuid(),
                 'scratch must be an owned nonsymlink directory')
-        self.storage = kernel_storage.KernelStorage(root, self.privileged, self.measure_mapper)
+        self.storage = kernel_storage.KernelStorage(root, self.privileged, self.measure_mapper if release is None else None)
         self.mapper_helper = None
         self.root = self.storage.overhead.path
         self.overlay = self.storage.overlay.path
@@ -844,30 +844,39 @@ class Probe:
             self.mapper_helper = script
             stack.pop_all()
 
-    def measure_mapper(self, lease, identity, mount):
+    def measure_mapper(self, lease, identity, mount, operation_end=None):
         remaining = signal.getitimer(signal.ITIMER_REAL)[0]
         now = time.monotonic()
-        end = min(now + 2, self.phase_end or now + 2, now + (remaining or 2))
+        end = min(now + 2, self.phase_end if self.phase_end is not None else now + 2,
+                  now + (remaining or 2), operation_end if operation_end is not None else now + 2)
         reason = 'unavailable'
         try:
             require(os.getpid() == 1 and os.getuid() != 0 and end > now, 'linear mapper controller unavailable')
             if self.mapper_helper is None:
                 self.seal_mapper_helper(end - time.monotonic())
-            seconds = end - time.monotonic()
-            require(seconds > .05, 'linear mapper deadline exhausted')
-            argv = ['/usr/bin/sudo', '-n', '/usr/bin/timeout', '--signal=KILL', f'{seconds-.05:.6f}s',
-                    '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'LANG=C.UTF-8',
-                    '/usr/bin/python3', '-IBS', '/proc/self/fd/0', 'measure-linear',
-                    str(lease), str(identity[0]), str(identity[1]), mount, self.source]
-            result = subprocess.run(argv, stdin=self.mapper_helper, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                    env=SAFE_ENV, timeout=seconds)
-            if result.returncode == 0:
-                valid = re.fullmatch(rb'linear ([0-9a-f]{64})\n', result.stdout)
+            fd = os.memfd_create('dev-pair-mapper-reply', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+            try:
+                os.ftruncate(fd, 128)
+                fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+                seconds = end - time.monotonic()
+                require(seconds > .05, 'linear mapper deadline exhausted')
+                argv = ['/usr/bin/sudo', '-n', '/usr/bin/timeout', '--signal=KILL', f'{seconds-.05:.6f}s',
+                        '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'LANG=C.UTF-8',
+                        '/usr/bin/python3', '-IBS', '/proc/self/fd/0', 'measure-linear',
+                        str(lease), str(identity[0]), str(identity[1]), mount, self.source]
+                result = subprocess.run(argv, stdin=self.mapper_helper, stdout=fd, stderr=subprocess.DEVNULL,
+                                        env=SAFE_ENV, timeout=seconds)
+                count = os.lseek(fd, 0, os.SEEK_CUR)
+                response = os.pread(fd, count, 0) if 0 < count < 128 else b''
+            finally:
+                os.close(fd)
+            if result.returncode == 0 and time.monotonic() < end:
+                valid = re.fullmatch(rb'linear ([0-9a-f]{64})\n', response)
                 if valid:
                     self.report['kernel_storage_mapper'] = 'linear'
                     return valid[1].decode()
-                observed = result.stdout.decode('ascii', errors='ignore').removesuffix('\n')
-                if observed in kernel_storage.DM_REFUSALS and result.stdout == (observed + '\n').encode():
+                observed = response.decode('ascii', errors='ignore').removesuffix('\n')
+                if observed in kernel_storage.DM_REFUSALS and response == (observed + '\n').encode():
                     reason = observed
         except (Blocked, OSError, ValueError, subprocess.SubprocessError):
             pass
@@ -902,8 +911,8 @@ class Probe:
                 config.write(f'{name} = {json.dumps(str(self.root / relative))}\n')
             config.write(f'[network]\nnetwork_config_dir = {json.dumps(str(self.root / "network"))}\n')
 
-    def storage_measurement(self, live=False):
-        measurement = self.storage.observe()
+    def storage_measurement(self, live=False, mapper_end=None):
+        measurement = self.storage.observe() if mapper_end is None else self.storage.observe(end=mapper_end)
         if self.image_copy_active and not live:
             require(measurement['overhead']['available_bytes'] >= fedora_oci.UNLINKED_RESERVE,
                     'capacity blocked: image-copy unlinked spool reserve exceeds overhead')
@@ -917,6 +926,10 @@ class Probe:
         require(timeout > 0, name + ' phase execution budget exhausted')
         log = bytearray()
         started = time.monotonic()
+        mapper_end = started + timeout if self.storage.mapper_binding is not None else None
+        if mapper_end is not None:
+            self.storage_measurement(live=True, mapper_end=mapper_end)
+            require(time.monotonic() < mapper_end, name + ' deadline exceeded before dependent child')
         def child_limits():
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
             if file_limit is not None:
@@ -930,7 +943,7 @@ class Probe:
         if report_pipe is not None:
             selector.register(report_pipe.reader, selectors.EVENT_READ, 'report')
         exited = None
-        next_storage = 0
+        next_storage = 0 if mapper_end is None else time.monotonic() + 1
         network_observed = not observe_network
         try:
             while selector.get_map() or process.poll() is None:
@@ -943,8 +956,11 @@ class Probe:
                     exited = now
                     if report_pipe is not None:
                         report_pipe.release_keeper()
-                if disk_check and exited is None and now >= next_storage:
-                    self.storage_measurement(live=True)
+                if (disk_check or mapper_end is not None) and exited is None and now >= next_storage:
+                    if mapper_end is None:
+                        self.storage_measurement(live=True)
+                    else:
+                        self.storage_measurement(live=True, mapper_end=mapper_end)
                     next_storage = time.monotonic() + 1
                 events = selector.select(timeout=.1 if report_pipe is not None else 1)
                 for key, _ in events:
@@ -971,10 +987,18 @@ class Probe:
                 # held writer cannot keep this controller alive indefinitely.
                 if report_pipe is not None and exited is not None and time.monotonic() - exited >= 1:
                     break
-            process.wait(timeout=5)
+            if mapper_end is None:
+                process.wait(timeout=5)
+            else:
+                remaining = mapper_end - time.monotonic()
+                require(remaining > 0, name + ' deadline exceeded')
+                process.wait(timeout=min(5, remaining))
             require(network_observed, 'VM exited before its actual network isolation could be inspected')
             require(process.returncode == 0, name + ' failed with exit ' + str(process.returncode))
-            if disk_check:
+            if mapper_end is not None:
+                self.storage_measurement(live=True, mapper_end=mapper_end)
+                require(time.monotonic() < mapper_end, name + ' deadline exceeded after dependent child')
+            elif disk_check:
                 self.storage_measurement(live=True)
             return (bytes(log), bytes(report_pipe.data)) if report_pipe is not None else bytes(log)
         except BaseException:
@@ -1054,6 +1078,8 @@ class Probe:
         if self.release is not None:
             self.release.allocate(self)
         self.initialize_directories()
+        if self.storage.mapper_binding is not None:
+            self.storage.parent_free()
         version = run_small(self.podman + ['version', '--format=json']).decode()
         self.report['runner'] = {'kernel': os.uname().release, 'image_version': os.environ.get('ImageVersion', 'unreported'),
                                  'podman': json.loads(version), 'slirp_version': evidence_tail(slirp_version, 1000), 'memory_bytes': mem,

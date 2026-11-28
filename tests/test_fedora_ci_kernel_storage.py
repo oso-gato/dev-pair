@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import fedora_ci as ci
 import fedora_ci_storage as storage
+import platform_release_ci as platform_ci
 
 
 class FedoraKernelStorageTests(unittest.TestCase):
@@ -359,15 +360,32 @@ class HostedMapperTests(unittest.TestCase):
             data[:] = self.status()
             captured.append(data)
 
+        credential_steps = []
+
+        def geometry_after_drop(*_args):
+            self.assertEqual(credential_steps, [('groups', []), ('gid', (1000,)*3), ('uid', (1000,)*3)])
+            return (1, 2)
+
         with (mock.patch.object(storage, 'fixed_scalar', return_value=b'10:236') as device,
+              mock.patch.object(storage, 'block_link', return_value=Path('/sys/devices/virtual/block/dm-7')),
+              mock.patch.object(storage, 'native_device', return_value=('disk', 'device-mapper')) as device_type,
               mock.patch.object(storage, 'open_directory', return_value=21) as directory,
               mock.patch.object(storage.os, 'stat', return_value=control),
               mock.patch.object(storage.os, 'open', return_value=22) as opened,
               mock.patch.object(storage.os, 'fstat', return_value=control),
               mock.patch.object(storage.os, 'close') as close,
+              mock.patch.object(storage.os, 'setgroups', side_effect=lambda groups: credential_steps.append(('groups', groups))),
+              mock.patch.object(storage.os, 'setresgid', side_effect=lambda *group: credential_steps.append(('gid', group))),
+              mock.patch.object(storage.os, 'setresuid', side_effect=lambda *user: credential_steps.append(('uid', user))),
+              mock.patch.object(storage.os, 'getgroups', return_value=[]),
+              mock.patch.object(storage.os, 'getresuid', return_value=(1000,)*3),
+              mock.patch.object(storage.os, 'getresgid', return_value=(1000,)*3),
               mock.patch.object(storage.fcntl, 'ioctl', side_effect=kernel_reply) as invoke,
-              mock.patch.object(storage, 'linear_geometry', return_value=(1, 2)) as geometry):
-            self.assertRegex(storage.live_linear(self.device), r'^[0-9a-f]{64}$')
+              mock.patch.object(storage, 'linear_geometry', side_effect=geometry_after_drop) as geometry):
+            self.assertRegex(storage.live_linear(self.device, 1000, 1000), r'^[0-9a-f]{64}$')
+            device_type.return_value = ('partition', 'device-mapper')
+            with self.assertRaisesRegex(storage.StorageBlocked, '^topology$'):
+                storage.live_linear(self.device, 1000, 1000)
             directory.assert_called_once_with('/dev/mapper')
             self.assertEqual(str(device.call_args.args[0]), '/sys/class/misc/device-mapper/dev')
             opened.assert_called_once_with('control', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=21)
@@ -423,24 +441,27 @@ class HostedMapperTests(unittest.TestCase):
         os.close(fd)
         rows = [(mount, storage.device_name(lease.stat().st_dev), Path('/'), Path('/'), ['rw'], [], 'ext4', ['rw'])]
         fs = SimpleNamespace(f_frsize=4096, f_bavail=storage.INITIAL_PARENT_FREE // 4096, f_favail=4, f_flag=0)
-        helper = mock.Mock(side_effect=['a'*64, 'b'*64, 'a'*64])
-        kernel = storage.KernelStorage(lease, mock.Mock(), helper)
-        self.addCleanup(kernel.close_mapper)
-        with (mock.patch.object(storage, 'mount_table', return_value=rows),
-              mock.patch.object(storage, 'verify_native_device', side_effect=storage.MapperParent),
-              mock.patch.object(storage.os, 'fstatvfs', return_value=fs),
-              mock.patch.object(kernel.overhead, 'configure') as overhead,
-              mock.patch.object(kernel.overlay, 'configure') as overlay,
-              mock.patch.object(kernel.overhead, 'release') as release):
-            with self.assertRaisesRegex(storage.StorageBlocked, 'binding changed'):
-                kernel.configure()
-            overhead.assert_called_once()
-            overlay.assert_not_called()
-            self.assertEqual(storage.identity(os.fstat(kernel.mapper_fd)), kernel.lease_identity)
-            self.assertEqual(helper.call_args.args, (lease, kernel.lease_identity, mount))
-            with self.assertRaisesRegex(storage.StorageBlocked, 'binding changed'):
-                kernel.release()
-            release.assert_not_called()
+        for fault in ('b'*64, storage.StorageBlocked('state'), OSError('unavailable')):
+            with self.subTest(fault=type(fault).__name__):
+                helper = mock.Mock(side_effect=['a'*64, fault, 'a'*64])
+                kernel = storage.KernelStorage(lease, mock.Mock(), helper)
+                self.addCleanup(kernel.close_mapper)
+                with (mock.patch.object(storage, 'mount_table', return_value=rows),
+                      mock.patch.object(storage, 'verify_native_device', side_effect=storage.MapperParent),
+                      mock.patch.object(storage.os, 'fstatvfs', return_value=fs),
+                      mock.patch.object(kernel.overhead, 'configure') as overhead,
+                      mock.patch.object(kernel.overlay, 'configure') as overlay,
+                      mock.patch.object(kernel.overhead, 'release') as release):
+                    with self.assertRaises((storage.StorageBlocked, OSError)):
+                        kernel.configure()
+                    overhead.assert_called_once()
+                    overlay.assert_not_called()
+                    self.assertEqual(storage.identity(os.fstat(kernel.mapper_fd)), kernel.lease_identity)
+                    self.assertEqual(helper.call_args.args, (lease, kernel.lease_identity, mount, None))
+                    with self.assertRaisesRegex(storage.StorageBlocked, 'binding changed'):
+                        kernel.release()
+                    self.assertEqual(helper.call_count, 2)
+                    release.assert_not_called()
 
     def test_mapper_drift_reaps_processes_before_preserving_owned_storage(self):
         lease = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -461,21 +482,85 @@ class HostedMapperTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 os.fstat(descriptor)
 
+    def test_only_labelled_role_controller_can_use_mapper(self):
+        lease = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fd = storage.open_directory(lease)
+        mount = storage.fd_mount_id(fd)
+        os.close(fd)
+        row = (mount, storage.device_name(lease.stat().st_dev), Path('/'), Path('/'), ['rw'], [], 'ext4', ['rw'])
+        fs = SimpleNamespace(f_frsize=4096, f_bavail=storage.INITIAL_PARENT_FREE // 4096, f_favail=4, f_flag=0)
+        release = mock.Mock()
+        release.report_identity.return_value = ('.github/workflows/platform-release.yml', {})
+        with (mock.patch.object(ci.Probe, 'measure_mapper', return_value='a'*64) as measure,
+              mock.patch.object(storage, 'mount_table', return_value=[row]),
+              mock.patch.object(storage, 'verify_native_device', side_effect=storage.MapperParent('device-mapper')),
+              mock.patch.object(storage.os, 'fstatvfs', return_value=fs)):
+            outer = platform_ci.OuterStorage(lease, mock.Mock())
+            for protected in (outer, *(ci.Probe('a'*40, lease, role, release=release).storage for role in ci.SCENARIOS)):
+                with self.assertRaisesRegex(storage.MapperParent, 'device-mapper'):
+                    protected.configure()
+                self.assertFalse(protected.started)
+            measure.assert_not_called()
+            for role in ci.SCENARIOS:
+                probe = ci.Probe('a'*40, lease, role)
+                self.addCleanup(probe.storage.close_mapper)
+                probe.storage.parent_free()
+            self.assertEqual(measure.call_count, 2)
+
+    def test_mapper_dependent_child_checks_before_spawn_and_at_its_own_cutoff(self):
+        lease = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        probe = ci.Probe('a'*40, lease)
+        probe.storage.mapper_binding = 'a'*64
+        cmd = [sys.executable, '-c', 'print("dependent fixture")']
+        with (mock.patch.object(probe, 'storage_measurement', side_effect=storage.StorageBlocked('state')),
+              mock.patch.object(ci.subprocess, 'Popen') as launch):
+            with self.assertRaisesRegex(storage.StorageBlocked, 'state'):
+                probe.bounded(cmd, 2, 'fixture')
+            launch.assert_not_called()
+
+        deadlines, clock = [], 100.0
+
+        def observe(*, live, mapper_end):
+            nonlocal clock
+            self.assertTrue(live)
+            deadlines.append(mapper_end)
+            if len(deadlines) == 2:
+                clock = 102.0
+
+        with (mock.patch.object(probe, 'storage_measurement', side_effect=observe),
+              mock.patch.object(ci, 'time', SimpleNamespace(monotonic=lambda: clock))):
+            with self.assertRaisesRegex(ci.Blocked, 'deadline exceeded after dependent child'):
+                probe.bounded(cmd, 2, 'fixture')
+        self.assertEqual(deadlines, [102.0, 102.0])
+
     def test_root_wrapper_uses_exact_sealed_source_and_projected_output(self):
         lease = Path(self.enterContext(tempfile.TemporaryDirectory()))
         probe = ci.Probe('a'*40, lease)
         self.addCleanup(lambda: probe.mapper_helper.close() if probe.mapper_helper is not None else None)
         source = Path(storage.__file__).read_bytes()
         evil = b'PRIVATE: discarded payload\n'
+        replies = iter((b'linear ' + b'1'*64 + b'\n', evil, b'thin\n', b'x'*200))
+
+        def write_reply(argv, **options):
+            reply = options['stdout']
+            self.assertEqual(os.fstat(reply).st_size, 128)
+            seals = storage.fcntl.F_SEAL_GROW | storage.fcntl.F_SEAL_SHRINK | storage.fcntl.F_SEAL_SEAL
+            self.assertEqual(storage.fcntl.fcntl(reply, storage.fcntl.F_GET_SEALS), seals)
+            data = next(replies)
+            self.assertEqual(os.write(reply, data[:128]), min(len(data), 128))
+            if len(data) > 128:
+                with self.assertRaises(OSError):
+                    os.write(reply, data[128:])
+            return subprocess.CompletedProcess(argv, 0)
+
         with (mock.patch.object(ci, 'run_small', return_value=source) as inspect_source,
               mock.patch.object(ci.os, 'getpid', return_value=1),
               mock.patch.object(ci.os, 'getuid', return_value=1000),
-              mock.patch.object(ci.subprocess, 'run', side_effect=(
-                  subprocess.CompletedProcess([], 0, b'linear ' + b'1'*64 + b'\n'),
-                  subprocess.CompletedProcess([], 0, evil),
-                  subprocess.CompletedProcess([], 0, b'thin\n'))) as invoke):
-            self.assertEqual(probe.measure_mapper(lease, probe.scratch_identity, '90'), '1'*64)
-            for reason in ('unavailable', 'thin'):
+              mock.patch.object(ci.subprocess, 'run', side_effect=write_reply) as invoke):
+            end = ci.time.monotonic() + 1
+            self.assertEqual(probe.measure_mapper(lease, probe.scratch_identity, '90', end), '1'*64)
+            self.assertLessEqual(invoke.call_args.kwargs['timeout'], 1)
+            for reason in ('unavailable', 'thin', 'unavailable'):
                 with self.assertRaisesRegex(storage.StorageBlocked, reason) as caught:
                     probe.measure_mapper(lease, probe.scratch_identity, '90')
                 self.assertNotIn('PRIVATE', str(caught.exception))
