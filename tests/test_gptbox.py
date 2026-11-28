@@ -812,6 +812,27 @@ class MaintenanceHostAdmissionTests(unittest.TestCase):
             self.assertEqual(self.trace, [])
             self.assertFalse(self.app.state.exists())
 
+    def test_final_public_helper_check_is_reported_as_executing_source(self):
+        upstream = self.root / 'upstream'
+        upstream.mkdir()
+        for name in ('distrobox-init', 'distrobox-enter'):
+            (upstream / name).write_text('recorded upstream fixture\n')
+
+        def command(*argv):
+            return g.DBX_SHA if 'rev-parse' in argv else 'recorded upstream fixture\n'
+
+        command.phase = self.boundary('phase')
+        self.app.run = command
+        with (patch.object(self.app, 'preflight'), patch.object(self.app, 'context_inputs'),
+              patch.object(self.app, 'protect_host_sources'), patch.object(self.app, 'source'),
+              patch.object(self.app, 'protected', side_effect=Path),
+              patch.object(g.candidate, 'verify'), patch.object(self.app, 'verify_public_input_source',
+              side_effect=g.Blocked('untrusted helper details')) as helper):
+            result = self.run_cli(['--bootstrap-source', '192.0.2.33/32', '--apply'])
+        helper.assert_called_once_with(SOURCE)
+        self.assertEqual(result, (2, '', 'Maintenance host preparation blocked at source-verification/executing-source (rejected)\n'))
+        self.assertFalse(self.app.state.exists())
+
     def test_password_rejection_after_lock_uses_existing_protected_error_surface(self):
         with ExitStack() as stack:
             for method in ('preflight', 'context_inputs', 'protect_host_sources', 'protected', 'inputs',

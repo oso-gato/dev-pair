@@ -430,6 +430,7 @@ class Gptbox(Bootstrap):
             if recorded.encode() != path.read_bytes():
                 raise Blocked('upstream Distrobox script does not match exact Git object')
             scripts[name] = path.read_bytes()
+        self.source_stage = 'executing-source'
         self.verify_public_input_source(revision)
         return manifest, scripts
 
