@@ -830,6 +830,7 @@ class Probe:
                           f'{seconds:.6f}s', *args], timeout=seconds + 2)
 
     def seal_mapper_helper(self, seconds):
+        seals = kernel_storage.mapper_seals()
         source = run_small(['/usr/bin/git', '-C', str(self.repo), 'cat-file', 'blob',
                             self.source + ':tools/fedora_ci_storage.py'], timeout=seconds)
         require(0 < len(source) <= 65536 and sha256(source) == self.report['storage_controller_sha256'],
@@ -839,7 +840,7 @@ class Probe:
             script = stack.enter_context(os.fdopen(fd, 'w+b'))
             script.write(source)
             script.flush()
-            fcntl.fcntl(fd, fcntl.F_ADD_SEALS, kernel_storage.DM_SEALS)
+            fcntl.fcntl(fd, fcntl.F_ADD_SEALS, seals)
             script.seek(0)
             self.mapper_helper = script
             stack.pop_all()
@@ -878,10 +879,25 @@ class Probe:
                 observed = response.decode('ascii', errors='ignore').removesuffix('\n')
                 if observed in kernel_storage.DM_REFUSALS and response == (observed + '\n').encode():
                     reason = observed
-        except (Blocked, OSError, ValueError, subprocess.SubprocessError):
+        except (AttributeError, Blocked, OSError, ValueError, subprocess.SubprocessError):
             pass
         self.report['kernel_storage_mapper'] = reason
         raise kernel_storage.StorageBlocked('native linear mapper verification blocked (' + reason + ')')
+
+    def backing_call(self, timeout, invoke, *, operation_end=None, cleanup=False):
+        if self.storage.mapper_binding is None:
+            return invoke(timeout)
+        now = time.monotonic()
+        alarm = signal.getitimer(signal.ITIMER_REAL)[0]
+        end = min(candidate for candidate in (now + timeout, operation_end, self.phase_end, now + alarm if alarm else None)
+                  if candidate is not None)
+        self.storage.parent_free(reserve=not cleanup, end=end)
+        remaining = end - time.monotonic()
+        require(remaining > 0, 'mapper-backed operation deadline exhausted before command')
+        result = invoke(remaining)
+        self.storage.parent_free(reserve=not cleanup, end=end)
+        require(time.monotonic() < end, 'mapper-backed operation deadline exhausted after command')
+        return result
 
     def phase(self, name, status, detail):
         self.report['phases'][name] = {'status': status, 'detail': evidence_tail(detail, 4000)}
@@ -919,14 +935,17 @@ class Probe:
         self.report['kernel_storage_last_sample'] = measurement
         return measurement
 
-    def bounded(self, argv, timeout, name, disk_check=True, file_limit=None, report_pipe=None, observe_network=False, tooling_stages=False):
+    def bounded(self, argv, timeout, name, disk_check=True, file_limit=None, report_pipe=None, observe_network=False,
+                tooling_stages=False, *, operation_end=None):
         """Bound logs/time and watch storage while a native child runs."""
         if self.phase_end is not None:
             timeout = min(timeout, self.phase_end - time.monotonic())
         require(timeout > 0, name + ' phase execution budget exhausted')
         log = bytearray()
         started = time.monotonic()
-        mapper_end = started + timeout if self.storage.mapper_binding is not None else None
+        mapper_end = None
+        if self.storage.mapper_binding is not None:
+            mapper_end = min(started + timeout, operation_end) if operation_end is not None else started + timeout
         if mapper_end is not None:
             self.storage_measurement(live=True, mapper_end=mapper_end)
             require(time.monotonic() < mapper_end, name + ' deadline exceeded before dependent child')
@@ -948,9 +967,12 @@ class Probe:
         try:
             while selector.get_map() or process.poll() is None:
                 now = time.monotonic()
-                require(now - started < timeout, name + ' deadline exceeded')
+                require(now < (started + timeout if mapper_end is None else mapper_end), name + ' deadline exceeded')
                 if not network_observed and now - started > 1:
-                    self.observe_vm_network()
+                    if mapper_end is None:
+                        self.observe_vm_network()
+                    else:
+                        self.observe_vm_network(operation_end=mapper_end)
                     network_observed = True
                 if process.poll() is not None and exited is None:
                     exited = now
@@ -962,7 +984,10 @@ class Probe:
                     else:
                         self.storage_measurement(live=True, mapper_end=mapper_end)
                     next_storage = time.monotonic() + 1
-                events = selector.select(timeout=.1 if report_pipe is not None else 1)
+                wait = .1 if report_pipe is not None else 1
+                if mapper_end is not None:
+                    wait = min(wait, max(0, mapper_end - time.monotonic()))
+                events = selector.select(timeout=wait)
                 for key, _ in events:
                     maximum = min(65536, max(1, LOG_LIMIT - self.log_used + 1))
                     if key.data == 'report':
@@ -1078,9 +1103,7 @@ class Probe:
         if self.release is not None:
             self.release.allocate(self)
         self.initialize_directories()
-        if self.storage.mapper_binding is not None:
-            self.storage.parent_free()
-        version = run_small(self.podman + ['version', '--format=json']).decode()
+        version = self.backing_call(30, lambda seconds: run_small(self.podman + ['version', '--format=json'], timeout=seconds)).decode()
         self.report['runner'] = {'kernel': os.uname().release, 'image_version': os.environ.get('ImageVersion', 'unreported'),
                                  'podman': json.loads(version), 'slirp_version': evidence_tail(slirp_version, 1000), 'memory_bytes': mem,
                                  'slirp_required_features': list(slirp_features), 'slirp_help_sha256': sha256(slirp_help)}
@@ -1111,8 +1134,11 @@ class Probe:
             download(url, signed / name, size, exact_size=size, expected_sha=expected)
         def reconcile_copy():
             require(not self.image_copy_active, 'image copy worker termination unresolved; owned scratch preserved')
+            if self.storage.mapper_binding is not None:
+                self.storage.parent_free(reserve=False)
         def remove_copy(path):
-            run_small(['sudo','-n','/bin/rm','-rf','--',str(path)],timeout=20)
+            self.backing_call(20, lambda seconds: run_small(['sudo','-n','/bin/rm','-rf','--',str(path)],timeout=seconds),
+                              cleanup=True)
         with fedora_oci.image_workspaces(self.root, reconcile=reconcile_copy, remove=remove_copy) as (copy_tmp, verification_root):
             with fedora_oci.verified(signed, temporary_parent=verification_root, leased=True) as (plain, proof):
                 def local_image(*args, **kwargs):
@@ -1121,19 +1147,26 @@ class Probe:
                     try:
                         seconds = min(kwargs.get('timeout',120),self.phase_end-time.monotonic() if self.phase_end else 120)
                         require(seconds > 0,'image copy deadline exhausted')
-                        extra = ['/usr/bin/timeout','--signal=TERM','--kill-after=1s',str(seconds)+'s']
-                        if args[0]=='save': extra += ['/usr/bin/prlimit','--fsize='+str(fedora_oci.SAVE_FILE_LIMIT)+':'+str(fedora_oci.SAVE_FILE_LIMIT)]
-                        prefix = self.engine_command(copy_tmp=copy_tmp, limits=extra)
+                        end = time.monotonic() + seconds if self.storage.mapper_binding is not None else None
                         self.image_copy_active=True
                         # Preflight one copy's headroom. The overhead filesystem
                         # also charges open, unlinked files during the copy.
                         try:
-                            self.storage_measurement()
+                            if end is None:
+                                self.storage_measurement()
+                            else:
+                                self.storage_measurement(mapper_end=end)
+                                seconds = end - time.monotonic()
+                                require(seconds > 0, 'image copy deadline exhausted before command')
                         except BaseException:
                             self.image_copy_active=False  # The worker has not been launched.
                             raise
+                        extra = ['/usr/bin/timeout','--signal=TERM','--kill-after=1s',str(seconds)+'s']
+                        if args[0]=='save': extra += ['/usr/bin/prlimit','--fsize='+str(fedora_oci.SAVE_FILE_LIMIT)+':'+str(fedora_oci.SAVE_FILE_LIMIT)]
+                        prefix = self.engine_command(copy_tmp=copy_tmp, limits=extra)
                         self.engine_activity=True  # Even a failed launch may leave owned engine resources.
-                        value=self.bounded(prefix+list(args),seconds,'owned image copy',tooling_stages=operation=='build')
+                        timing = {'operation_end': end} if end is not None else {}
+                        value=self.bounded(prefix+list(args),seconds,'owned image copy',tooling_stages=operation=='build', **timing)
                         self.image_copy_active=False
                         return value
                     except (Blocked, OSError, ValueError, subprocess.SubprocessError) as error:
@@ -1155,7 +1188,8 @@ class Probe:
                                       '--memory=2g', '--cpu-quota=200000', '--force-rm',
                                       '--ulimit=fsize=2147483648:2147483648', '--iidfile=' + str(self.root / 'tool-image'),
                                       '--file=' + str(build / 'Containerfile'), str(build), timeout=600)
-        self.image = run_small(['sudo', '-n', '/usr/bin/cat', str(self.root / 'tool-image')]).decode().strip()
+        self.image = self.backing_call(30, lambda seconds: run_small(
+            ['sudo', '-n', '/usr/bin/cat', str(self.root / 'tool-image')], timeout=seconds)).decode().strip()
         require(re.fullmatch('sha256:[0-9a-f]{64}', self.image), 'tool image ID missing')
         packages = self.helper(self.run_args('/usr/bin/cat', mounts=False) + [self.image, '/tool-rpms.txt', '/tool-rpm-sha256.txt'])
         self.report['tooling'] = {'base': BASE, 'image_id': self.image, 'rpm_manifest': packages.decode()}
@@ -1267,7 +1301,9 @@ class Probe:
             except (Blocked, OSError, subprocess.SubprocessError):
                 self.report['kvm'] = 'actual initialization failed; bounded TCG fallback selected'
                 # A failed --rm command may still be stopping; remove own name.
-                subprocess.run(self.podman + ['rm', '--force', self.container], env=SAFE_ENV, capture_output=True, timeout=15)
+                self.backing_call(15, lambda seconds: subprocess.run(self.podman + ['rm', '--force', self.container],
+                                                                    env=SAFE_ENV, capture_output=True, timeout=seconds),
+                                  cleanup=True)
         self.report['acceleration'] = accel
         args = self.run_args('/usr/bin/python3', vm=True)
         if accel == 'kvm':
@@ -1291,8 +1327,9 @@ class Probe:
         for name, phase in guest['phases'].items():
             self.phase(name, phase['status'], phase['detail'])
 
-    def observe_vm_network(self):
-        data = run_small(self.podman + ['inspect', '--type=container', self.container], timeout=5)
+    def observe_vm_network(self, *, operation_end=None):
+        data = self.backing_call(5, lambda seconds: run_small(
+            self.podman + ['inspect', '--type=container', self.container], timeout=seconds), operation_end=operation_end)
         rows = json.loads(data)
         require(type(rows) is list and len(rows) == 1, 'Owned VM network inspection unavailable')
         row = rows[0]
@@ -1302,19 +1339,25 @@ class Probe:
                 'Actual VM network/port isolation mismatch')
         pid = row['State']['Pid']
         require(type(pid) is int and pid > 1, 'Owned VM process unavailable for namespace observation')
-        namespace = run_small(['sudo', '-n', '/usr/bin/readlink', '/proc/' + str(pid) + '/ns/net'], timeout=5).decode().strip()
+        remaining = 5 if operation_end is None else min(5, operation_end - time.monotonic())
+        require(remaining > 0, 'VM network proof deadline exhausted')
+        namespace = run_small(['sudo', '-n', '/usr/bin/readlink', '/proc/' + str(pid) + '/ns/net'], timeout=remaining).decode().strip()
         require(namespace and namespace != os.readlink('/proc/self/ns/net'), 'VM tooling shares runner network namespace')
         self.report['network'] = {'mode': host['NetworkMode'], 'requested': 'slirp4netns:allow_host_loopback=false', 'published_ports': 'none', 'namespace': namespace,
                                   'runner_namespace': os.readlink('/proc/self/ns/net'),
                                   'qemu': 'IPv4 usernet; no forwarding', 'destination_acl': False}
 
-    def reconcile_processes(self):
+    def reconcile_processes(self, *, operation_end=None):
         require(os.getpid() == 1, 'private process namespace unavailable; owned storage preserved')
         namespace = os.readlink('/proc/self/ns/pid')
         for _ in range(3):
+            seconds = 10 if operation_end is None else min(10, operation_end - time.monotonic())
+            require(seconds > 0, 'native process cleanup deadline exhausted; owned storage preserved')
             self.privileged('/usr/bin/python3', '-B', str(pathlib.Path(kernel_storage.__file__).resolve()),
-                            'stop-children', namespace, seconds=10)
+                            'stop-children', namespace, seconds=seconds)
             until = time.monotonic() + 1
+            if operation_end is not None:
+                until = min(until, operation_end)
             while time.monotonic() < until:
                 try:
                     pid, _ = os.waitpid(-1, os.WNOHANG)
@@ -1325,15 +1368,34 @@ class Probe:
         raise Blocked('native process cleanup unresolved; owned storage preserved')
 
     def cleanup(self):
+        mapped = self.storage.mapper_binding is not None
+        alarm = signal.getitimer(signal.ITIMER_REAL)[0] if mapped else 0
+        operation_end = time.monotonic() + alarm if alarm else None
+        attempted = False
+
+        def reconcile():
+            nonlocal attempted
+            if mapped:
+                if attempted:
+                    return
+                attempted = True
+                self.reconcile_processes(operation_end=operation_end)
+            else:
+                self.reconcile_processes()
+
         try:
-            self.cleanup_owned()
+            self.cleanup_owned(reconcile)
+        except BaseException:
+            if mapped and self.storage.started:
+                reconcile()
+            raise
         finally:
             self.storage.close_mapper()
             if self.mapper_helper is not None:
                 self.mapper_helper.close()
                 self.mapper_helper = None
 
-    def cleanup_owned(self):
+    def cleanup_owned(self, reconcile):
         # No system reset, prune, shared storage deletion or runner cleanup.
         # Rootful storage exists solely below the controller's mkdtemp leaf.
         info = self.lease.lstat()
@@ -1341,32 +1403,28 @@ class Probe:
                 (info.st_dev, info.st_ino) == self.scratch_identity, 'scratch identity changed; cleanup refused')
         if self.image_copy_active:
             require(self.storage.started, 'image copy worker unresolved; owned scratch preserved')
-            self.reconcile_processes()
+            reconcile()
             self.image_copy_active = False
         if self.storage.mapper_fd is not None and self.storage.started:
-            try:
-                self.storage.parent_free(reserve=False)
-            except (OSError, ValueError):
-                # Process teardown needs no backing access. A changed map
-                # must leave its files and mounts for separate reconciliation.
-                self.reconcile_processes()
-                raise
+            self.storage.parent_free(reserve=False)
         if self.engine_activity:
             self.storage.verify_engine_mount()
             for path, expected in self.engine_paths.items():
                 node = path.lstat()
                 require(stat.S_ISDIR(node.st_mode) and kernel_storage.identity(node) == expected,
                         'engine path changed; owned scratch preserved')
-            result = subprocess.run(self.podman + ['rm', '--force', '--all'], capture_output=True, env=SAFE_ENV, timeout=20)
+            result = self.backing_call(20, lambda seconds: subprocess.run(
+                self.podman + ['rm', '--force', '--all'], capture_output=True, env=SAFE_ENV, timeout=seconds), cleanup=True)
             require(result.returncode == 0, 'engine cleanup failed; owned scratch preserved for reconciliation: ' +
                     evidence_tail(result.stderr, 1500))
-            remaining = subprocess.run(self.podman + ['ps', '--all', '--external', '--format={{.ID}}'],
-                                       capture_output=True, env=SAFE_ENV, timeout=20)
+            remaining = self.backing_call(20, lambda seconds: subprocess.run(
+                self.podman + ['ps', '--all', '--external', '--format={{.ID}}'],
+                capture_output=True, env=SAFE_ENV, timeout=seconds), cleanup=True)
             require(remaining.returncode == 0 and not remaining.stdout.strip(),
                     'engine resource inventory unresolved; owned scratch preserved: ' +
                     evidence_tail(remaining.stderr, 1500))
         if self.storage.started:
-            self.reconcile_processes()
+            reconcile()
         if self.release is not None:
             self.release.close()
         self.storage.release()

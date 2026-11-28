@@ -468,6 +468,7 @@ class HostedMapperTests(unittest.TestCase):
         probe = ci.Probe('a'*40, lease)
         probe.storage.mapper_fd = storage.open_directory(lease)
         descriptor = probe.storage.mapper_fd
+        probe.storage.mapper_binding = 'a'*64
         probe.storage.started = probe.engine_activity = True
         with (mock.patch.object(probe.storage, 'parent_free', side_effect=storage.StorageBlocked('linear mapper binding changed')),
               mock.patch.object(probe, 'reconcile_processes') as reconcile,
@@ -481,6 +482,85 @@ class HostedMapperTests(unittest.TestCase):
             self.assertTrue(lease.exists())
             with self.assertRaises(OSError):
                 os.fstat(descriptor)
+
+    def test_cleanup_late_refusal_or_missing_lease_still_reaps_without_deleting(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as directory:
+                lease = Path(directory) / 'lease'
+                lease.mkdir()
+                probe = ci.Probe('a'*40, lease)
+                probe.storage.mapper_fd = storage.open_directory(lease)
+                probe.storage.mapper_binding = 'a'*64
+                probe.storage.started = probe.engine_activity = True
+                if missing:
+                    lease.rename(lease.with_suffix('.preserved'))
+                with (mock.patch.object(probe.storage, 'parent_free'),
+                      mock.patch.object(probe.storage, 'verify_engine_mount', side_effect=storage.StorageBlocked('state')),
+                      mock.patch.object(probe, 'reconcile_processes') as reconcile,
+                      mock.patch.object(probe.storage, 'release') as release,
+                      mock.patch.object(ci.subprocess, 'run') as engine):
+                    with self.assertRaises(FileNotFoundError if missing else storage.StorageBlocked):
+                        probe.cleanup()
+                    reconcile.assert_called_once()
+                    engine.assert_not_called()
+                    release.assert_not_called()
+
+    def test_pre_copy_refusal_preserves_both_workspace_leases_before_any_engine_or_delete(self):
+        lease = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        probe = ci.Probe('a'*40, lease)
+        probe.root.mkdir()
+        fd = storage.open_directory(lease)
+        mount = storage.fd_mount_id(fd)
+        os.close(fd)
+        row = (mount, storage.device_name(lease.stat().st_dev), Path('/'), Path('/'), ['rw'], [], 'ext4', ['rw'])
+        with (mock.patch.object(storage, 'mount_table', return_value=[row]),
+              mock.patch.object(storage, 'verify_native_device', side_effect=storage.MapperParent),
+              mock.patch.object(probe.storage, 'measure_mapper',
+                                side_effect=['a'*64, storage.StorageBlocked('state'), 'a'*64]) as measured,
+              mock.patch.object(ci, 'download'),
+              mock.patch.object(ci.fedora_oci, 'verified', return_value=contextlib.nullcontext((Path('/unused'), {}))),
+              mock.patch.object(ci.fedora_oci, 'import_image', side_effect=lambda engine, _source: engine('load')),
+              mock.patch.object(ci.shutil, 'disk_usage', return_value=SimpleNamespace(free=10**12)),
+              mock.patch.object(ci, 'run_small') as direct, mock.patch.object(probe, 'bounded') as launch,
+              mock.patch.object(probe, 'reconcile_processes') as reconcile):
+            probe.storage.parent_free(reserve=False)
+            probe.storage.started = True
+            self.addCleanup(probe.storage.close_mapper)
+            with self.assertRaisesRegex(storage.StorageBlocked, 'binding changed'):
+                probe.tooling()
+            self.assertTrue(probe.storage.mapper_changed)
+            for name in ('image-copy', 'verification-work'):
+                self.assertTrue((probe.root / name).is_dir())
+                self.assertTrue((probe.root / (name + '-owner.json')).is_file())
+            with self.assertRaisesRegex(storage.StorageBlocked, 'binding changed'):
+                probe.cleanup()
+            reconcile.assert_called_once()
+            direct.assert_not_called()
+            launch.assert_not_called()
+            self.assertEqual(measured.call_count, 2)
+
+    def test_nested_network_inspection_and_kvm_fallback_are_guarded(self):
+        probe = ci.Probe('a'*40, Path(self.enterContext(tempfile.TemporaryDirectory())))
+        probe.storage.mapper_binding = 'a'*64
+        probe.image = 'synthetic'
+        end = ci.time.monotonic() + 1
+        reports = [json.dumps([{'HostConfig': {'NetworkMode': 'slirp4netns'}, 'State': {'Pid': 2}}]).encode(),
+                   b'net:[private fixture]']
+        with (mock.patch.object(ci, 'run_small', side_effect=reports) as invoke,
+              mock.patch.object(probe.storage, 'parent_free') as parent):
+            probe.observe_vm_network(operation_end=end)
+            self.assertEqual(parent.call_args_list, [mock.call(reserve=True, end=end)]*2)
+            self.assertTrue(all(0 < call.kwargs['timeout'] <= 1 for call in invoke.call_args_list))
+        with (mock.patch.object(Path, 'exists', return_value=True),
+              mock.patch.object(ci.os, 'access', return_value=True),
+              mock.patch.object(Path, 'stat', return_value=SimpleNamespace(st_gid=1000)),
+              mock.patch.object(probe, 'storage_measurement'),
+              mock.patch.object(probe, 'helper', side_effect=ci.Blocked('KVM init failed')),
+              mock.patch.object(probe.storage, 'parent_free', side_effect=storage.StorageBlocked('state')),
+              mock.patch.object(ci.subprocess, 'run') as act):
+            with self.assertRaisesRegex(storage.StorageBlocked, '^state$'):
+                probe.boot()
+            act.assert_not_called()
 
     def test_only_labelled_role_controller_can_use_mapper(self):
         lease = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -534,6 +614,8 @@ class HostedMapperTests(unittest.TestCase):
         self.assertEqual(deadlines, [102.0, 102.0])
 
     def test_root_wrapper_uses_exact_sealed_source_and_projected_output(self):
+        if not hasattr(storage.fcntl, 'F_SEAL_WRITE'):
+            self.skipTest('file seals unavailable in this interpreter')
         lease = Path(self.enterContext(tempfile.TemporaryDirectory()))
         probe = ci.Probe('a'*40, lease)
         self.addCleanup(lambda: probe.mapper_helper.close() if probe.mapper_helper is not None else None)
@@ -573,5 +655,16 @@ class HostedMapperTests(unittest.TestCase):
                                               '/usr/bin/python3', '-IBS', '/proc/self/fd/0', 'measure-linear', str(lease)])
                 self.assertEqual(call.kwargs['stderr'], subprocess.DEVNULL)
                 self.assertLessEqual(call.kwargs['timeout'], 2)
-                self.assertEqual(storage.fcntl.fcntl(call.kwargs['stdin'], storage.fcntl.F_GET_SEALS), storage.DM_SEALS)
+                self.assertEqual(storage.fcntl.fcntl(call.kwargs['stdin'], storage.fcntl.F_GET_SEALS), storage.mapper_seals())
             self.assertNotIn('1'*64, json.dumps(probe.report))
+
+    def test_optional_seals_fail_closed_only_on_the_mapper_path(self):
+        probe = ci.Probe('a'*40, Path(self.enterContext(tempfile.TemporaryDirectory())))
+        with (mock.patch.object(storage, 'mapper_seals', side_effect=AttributeError),
+              mock.patch.object(ci.os, 'getpid', return_value=1),
+              mock.patch.object(ci.os, 'getuid', return_value=1000),
+              mock.patch.object(ci.subprocess, 'run') as launch):
+            self.assertEqual(probe.backing_call(5, lambda budget: budget), 5)
+            with self.assertRaisesRegex(storage.StorageBlocked, 'unavailable'):
+                probe.measure_mapper(probe.lease, probe.scratch_identity, '42')
+            launch.assert_not_called()

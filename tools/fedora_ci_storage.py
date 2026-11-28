@@ -130,7 +130,6 @@ DM_BUFFER = 16 * 1024
 DM_READ = (1 << 19) | (1 << 11)
 DM_SECURE = 1 << 15
 DM_ACTIVE = 1 << 5
-DM_SEALS = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
 DEVNUM = rb'([1-9][0-9]{0,3}):(0|[1-9][0-9]{0,6})'
 LINEAR_STATUS = re.compile(rb'target_name=linear,target_version=(1\.[45]\.0),device_name=' + DEVNUM +
                            rb',start=(0|[1-9][0-9]{0,19});\0')
@@ -138,6 +137,10 @@ DM_TYPES = {b'striped': 'striped', b'thin': 'thin', b'thin-pool': 'thin', b'cryp
             b'snapshot': 'snapshot', b'snapshot-origin': 'snapshot', b'snapshot-merge': 'snapshot'}
 DM_REFUSALS = {'abi', 'state', 'multiple', 'layout', 'striped', 'thin', 'crypt', 'snapshot', 'other',
                'topology', 'lease', 'unavailable'}
+
+
+def mapper_seals():
+    return fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
 
 
 def dm_device(major, minor):
@@ -270,8 +273,9 @@ def mapper_mount(fd, lease, expected_mount, rows):
 
 
 def linear_controller(source):
+    seals = mapper_seals()
     require(os.geteuid() == 0 and os.getpid() > 1 and os.uname().machine == 'x86_64'
-            and fcntl.fcntl(0, fcntl.F_GET_SEALS) & DM_SEALS == DM_SEALS, 'lease')
+            and fcntl.fcntl(0, fcntl.F_GET_SEALS) & seals == seals, 'lease')
     with open('/proc/1/cmdline', 'rb') as stream:
         raw = stream.read(4097)
     init = os.fsdecode(raw).rstrip('\0').split('\0')
@@ -322,7 +326,7 @@ def print_linear(lease, device, inode, mount, source):
         finally:
             os.close(parent)
         print('linear ' + fingerprint)
-    except (OSError, ValueError, IndexError, RuntimeError) as error:
+    except (AttributeError, OSError, ValueError, IndexError, RuntimeError) as error:
         reason = str(error) if type(error) is StorageBlocked else None
         print(reason if reason in DM_REFUSALS else 'unavailable')
 
