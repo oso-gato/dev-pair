@@ -1,7 +1,9 @@
 """Synthetic engine/command tests only: no Fedora, Podman or Distrobox runtime acceptance."""
 import copy
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import hashlib
 import importlib.util
+from io import StringIO
 import subprocess
 import json
 import os
@@ -735,6 +737,93 @@ class GptboxTests(unittest.TestCase):
             with self.assertRaisesRegex(g.Blocked, 'eight GiB'):
                 self.assemble()
         self.assertFalse(any(call[0][0] == '/usr/bin/systemd-run' for call in self.engine.calls))
+
+class MaintenanceHostAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.trace = []
+        self.app = g.Gptbox(self.root, SimpleNamespace(phase=self.boundary('phase')))
+        git = self.app.path('/usr/bin/git')
+        git.parent.mkdir(parents=True)
+        git.touch()
+        self.secret = self.root / 'owner-private-password'
+        self.secret.symlink_to('/not-an-authorized-password')
+        self.args = ['gptbox.py', 'prepare-maintenance-host', '--context', str(self.root / 'context'),
+                     '--expected-context-sha256', EXPECTED, '--distrobox-source', str(self.root / 'upstream'),
+                     '--source-sha', SOURCE]
+
+    @staticmethod
+    def stub(trace, name):
+        return lambda *args, **kwargs: trace.append(name)
+
+    def boundary(self, name):
+        @contextmanager
+        def entered(*args, **kwargs):
+            self.trace.append(name)
+            yield
+        return entered
+
+    def run_cli(self, arguments, *, uid=0):
+        stdout, stderr = StringIO(), StringIO()
+        with (patch.object(g, 'Gptbox', return_value=self.app), patch.object(sys, 'argv', self.args + arguments),
+              patch.object(g.os, 'getuid', return_value=uid), patch.object(g.os, 'geteuid', return_value=uid),
+              patch.dict(os.environ, {}, clear=True), redirect_stdout(stdout), redirect_stderr(stderr)):
+            status = g.main()
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_apply_reports_actual_managed_storage_stage_without_credential_or_lock_access(self):
+        protected = self.root / 'sensitive-storage-reference'
+
+        def storage_block():
+            self.trace.append('managed-storage')
+            raise PermissionError(13, 'untrusted exception details', str(protected))
+
+        with ExitStack() as stack:
+            for method in ('preflight', 'context_inputs', 'protect_host_sources', 'protected', 'inputs'):
+                stack.enter_context(patch.object(self.app, method, self.stub(self.trace, method)))
+            stack.enter_context(patch.object(self.app, 'maintenance_storage', storage_block))
+            lock = stack.enter_context(patch.object(self.app, 'lock'))
+            password = stack.enter_context(patch.object(g, 'operator_password'))
+            args = ['--bootstrap-source', '192.0.2.33/32', '--password-file', str(self.secret)]
+            result = self.run_cli([*args, '--apply'])
+            self.assertEqual(result, (2, '', 'Maintenance host preparation blocked at managed-storage (access-denied)\n'))
+            self.assertEqual(self.trace, ['phase', 'preflight', 'context_inputs', 'protect_host_sources',
+                                          'protected', 'inputs', 'managed-storage'])
+            lock.assert_not_called()
+            password.assert_not_called()
+            self.assertFalse(self.app.state.exists())
+            self.assertNotIn(str(protected), result[2])
+            self.assertEqual(self.run_cli([*args, '--apply'], uid=1000)[2],
+                             'Maintenance installation blocked; inspect protected evidence locally\n')
+            preview = self.run_cli(args)
+            self.assertEqual(preview[0], 0)
+            self.assertEqual(json.loads(preview[1])['source_verification'], 'complete')
+            self.assertEqual(preview[2], '')
+
+    def test_dangerous_console_evidence_stays_private_and_preview_keeps_existing_message(self):
+        with patch.object(self.app, 'ssh_ancestor', return_value=False):
+            args = ['--console-receipt', str(self.secret)]
+            self.assertEqual(self.run_cli([*args, '--apply']),
+                             (2, '', 'Maintenance host preparation blocked at bootstrap-access (rejected)\n'))
+            self.assertEqual(self.run_cli(args),
+                             (2, '', 'Maintenance installation blocked; inspect protected evidence locally\n'))
+            self.assertEqual(self.trace, [])
+            self.assertFalse(self.app.state.exists())
+
+    def test_password_rejection_after_lock_uses_existing_protected_error_surface(self):
+        with ExitStack() as stack:
+            for method in ('preflight', 'context_inputs', 'protect_host_sources', 'protected', 'inputs',
+                           'maintenance_storage', '_reject_development_host_intent'):
+                stack.enter_context(patch.object(self.app, method, self.stub(self.trace, method)))
+            stack.enter_context(patch.object(self.app, 'lock', self.boundary('bootstrap-lock')))
+            result = self.run_cli(['--bootstrap-source', '192.0.2.33/32', '--password-file', str(self.secret), '--apply'])
+        self.assertEqual(result, (2, '', 'Maintenance installation blocked; inspect protected evidence locally\n'))
+        self.assertIn('bootstrap-lock', self.trace)
+        self.assertIsNone(self.app.maintenance_admission_stage)
+        self.assertFalse(self.app.state.exists())
+
 
 class ProductionInputContractTests(unittest.TestCase):
     def test_refresh_tooling_is_unavailable_outside_the_authenticated_native_guest(self):

@@ -40,6 +40,10 @@ ROOT = STATE + '/gptbox-adapter'
 MAINTENANCE_STORE = '/var/lib/dev-pair/maintenance/images'
 MAINTENANCE_HOST_INTENT = STATE + '/prepare-maintenance-host.json'
 MAINTENANCE_HOST_DIAGNOSTIC = STATE + '/prepare-maintenance-host-diagnostics.json'
+MAINTENANCE_ADMISSION_STAGES = frozenset(('bootstrap-access', 'provider-ssh', 'execution-phase', 'host-preflight',
+                                         'context-content', 'protected-source', 'source-verification',
+                                         'managed-storage', 'bootstrap-lock'))
+MAINTENANCE_SOURCE_STAGES = frozenset(('context-source', 'executing-source', 'upstream-head-and-bytes'))
 PLATFORM_RELEASES = '/var/lib/dev-pair/platform-releases'
 IMPORTED_KIND = 'maintenance-imported-release-admission'
 ENTER_SHA256 = '75359e1965dcb9897a221db7818be098138154ee11c2eb2de34989a37c4b8bb8'
@@ -1785,6 +1789,7 @@ class Gptbox(Bootstrap):
 
     def prepare_maintenance_host(self, context, expected, upstream, revision, sources, password_file=None,
                                  apply=False, retry=False, console_receipt=None, provider_ssh=False):
+        self.maintenance_admission_stage = 'bootstrap-access'
         validate_access = getattr(self, 'validate_bootstrap_access', None)
         if validate_access is not None:
             sources = validate_access(sources or [], console_receipt)
@@ -1792,6 +1797,7 @@ class Gptbox(Bootstrap):
             sources = validate_sources(sources or [])
         else:
             raise Blocked('verified provider-console bootstrap support is unavailable')
+        self.maintenance_admission_stage = 'provider-ssh'
         if provider_ssh and (not sources or not getattr(self, 'observed_ssh_peer', lambda: None)()):
             raise Blocked('SSH-backed hPanel setup requires an observed SSH peer and scoped CIDRs')
         target = {'source_sha': revision, 'context_sha256': expected, 'standards_sha': candidate.STANDARDS,
@@ -1799,19 +1805,28 @@ class Gptbox(Bootstrap):
                   'provider_ssh': provider_ssh}
         if getattr(self, 'attended_access', False):
             target['attended_console'] = True
+        self.maintenance_admission_stage = 'execution-phase'
         with self.run.phase(PREPARE_EXECUTION + 120, 'dev-pair-maintenance-host', native=False):
+            self.maintenance_admission_stage = 'host-preflight'
             self.preflight()
+            self.maintenance_admission_stage = 'context-content'
             self.context_inputs(context, expected, revision)
+            self.maintenance_admission_stage = 'protected-source'
             self.protect_host_sources(upstream, revision)
             self.protected(Path(__file__).with_name('devbox.py'))
+            self.maintenance_admission_stage = 'source-verification'
+            self.source_stage = None
             available = self.path('/usr/bin/git').exists()
             if available:
                 self.inputs(context, expected, upstream, revision)
             if not apply:
                 return {**target, 'preview': 'prepare-maintenance-host', 'changes': False, 'job_admission': False,
                         'source_verification': 'complete' if available else 'pending signed Git prerequisite'}
+            self.maintenance_admission_stage = 'managed-storage'
             self.maintenance_storage()
+            self.maintenance_admission_stage = 'bootstrap-lock'
             with self.lock():
+                self.maintenance_admission_stage = None
                 self._reject_development_host_intent()
                 return self._prepare_maintenance_host_locked(target, context, upstream, password_file, retry, console_receipt)
 
@@ -2750,8 +2765,20 @@ def maintenance_install_cli(stage, argv):
                                                       args.source_sha, args.image, args.oci_manifest_sha256)
         print(json.dumps(result, sort_keys=True))
         return 0
-    except (Blocked, RuntimeError, ImportError, OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError):
-        print('Maintenance installation blocked; inspect protected evidence locally', file=sys.stderr)
+    except (Blocked, RuntimeError, ImportError, OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError) as error:
+        preparing = getattr(app, 'maintenance_admission_stage', None)
+        if (stage == 'prepare-maintenance-host' and args.apply and os.getuid() == os.geteuid() == 0
+                and preparing in MAINTENANCE_ADMISSION_STAGES):
+            detail = getattr(app, 'source_stage', None)
+            if preparing == 'source-verification' and detail in MAINTENANCE_SOURCE_STAGES:
+                preparing += '/' + detail
+            reasons = ((subprocess.TimeoutExpired, 'timed-out'), (TimeoutError, 'timed-out'),
+                       (FileNotFoundError, 'input-unavailable'), (PermissionError, 'access-denied'),
+                       (subprocess.SubprocessError, 'check-failed'))
+            reason = next((label for error_type, label in reasons if isinstance(error, error_type)), 'rejected')
+            print(f'Maintenance host preparation blocked at {preparing} ({reason})', file=sys.stderr)
+        else:
+            print('Maintenance installation blocked; inspect protected evidence locally', file=sys.stderr)
         return 2
 
 
