@@ -38,6 +38,7 @@ class ParentSpace:
     available_inodes: int | None
     metadata_bytes: int | None = None
     nodesize: int | None = None
+    mount: tuple[int, int] | None = None
 
     def metadata_needed(self, requested_inodes):
         # Budget two allocated metadata nodes per requested recovery inode.
@@ -123,7 +124,8 @@ def observe(path, error):
     try:
         parent = root_fd(path)
         try:
-            kind = filesystem_type(mount_id(parent))
+            identifier = mount_id(parent)
+            kind = filesystem_type(identifier)
             fs = os.fstatvfs(parent)
             if kind not in ('ext4', 'xfs', 'btrfs') or not (
                     fs.f_frsize > 0 and 0 <= fs.f_bavail <= fs.f_bfree <= fs.f_blocks
@@ -141,23 +143,30 @@ def observe(path, error):
                 metadata, nodesize = btrfs_metadata(fd)
             finally:
                 os.close(fd)
-            return ParentSpace(kind, free, None, metadata, nodesize)
+            return ParentSpace(kind, free, None, metadata, nodesize, (os.fstat(parent).st_dev, identifier))
         finally:
             os.close(parent)
     except (OSError, ValueError) as exc:
         raise error('physical storage byte or finite inode geometry is unavailable') from exc
 
 
-def provisioning_space(path, error, reserve_inodes):
+def provisioning_space(path, error, reserve_inodes, *, minimum_bytes=0, parent_mount=None):
     """Settle pending filesystem writes once before rejecting recovery capacity."""
-    space = observe(path, error)
-    if space.kind == 'btrfs' and space.metadata_bytes < space.metadata_needed(reserve_inodes):
+    def sample():
+        space = observe(path, error)
+        if parent_mount is not None and (space.kind != 'btrfs' or space.mount != parent_mount):
+            raise error('protected Btrfs backing filesystem changed')
+        return space
+
+    space = sample()
+    if (space.kind == 'btrfs' and space.available_bytes >= minimum_bytes
+            and space.metadata_bytes < space.metadata_needed(reserve_inodes)):
         try:
             subprocess.run(('/usr/bin/sync', '-f', '--', path), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, check=True, timeout=30)
         except (OSError, subprocess.SubprocessError) as exc:
             raise error('Btrfs metadata could not settle before storage provisioning') from exc
-        space = observe(path, error)
+        space = sample()
     return space
 
 
@@ -200,14 +209,18 @@ def verify_btrfs(fd, size, error):
             cursor += length
 
 
-def verify_backing(path, node, error):
+def verify_backing(path, node, error, *, parent_mount=None):
     """Recheck a protected Btrfs backing before admission or receipt publication."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
         current = os.fstat(fd)
         if (node.st_dev, node.st_ino, node.st_size) != (current.st_dev, current.st_ino, current.st_size):
             raise error('protected backing identity changed')
-        if filesystem_type(mount_id(fd)) == 'btrfs':
+        identifier = mount_id(fd)
+        kind = filesystem_type(identifier)
+        if parent_mount is not None and (kind != 'btrfs' or (current.st_dev, identifier) != parent_mount):
+            raise error('protected Btrfs backing filesystem changed')
+        if kind == 'btrfs':
             verify_btrfs(fd, node.st_size, error)
             return btrfs_identity(fd, error)
     except StorageBlocked as exc:

@@ -78,6 +78,27 @@ class BackingTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'dedicated metadata'):
                     backing.btrfs_metadata(5)
 
+    def test_backing_filesystem_proof_stays_on_the_original_mount_device(self):
+        with TemporaryDirectory() as parent:
+            leaf = Path(parent) / 'managed.ext4'
+            leaf.write_bytes(b'backing')
+            node = leaf.stat()
+            with (patch.object(backing, 'mount_id', return_value=14),
+                  patch.object(backing, 'filesystem_type', return_value='btrfs') as filesystem,
+                  patch.object(backing, 'verify_btrfs') as verify,
+                  patch.object(backing, 'btrfs_identity', return_value={'inode_generation': 1})):
+                for expected in ((node.st_dev + 1, 14), (node.st_dev, 15)):
+                    with self.assertRaisesRegex(RuntimeError, 'filesystem changed'):
+                        backing.verify_backing(leaf, node, RuntimeError, parent_mount=expected)
+                filesystem.return_value = 'ext4'
+                with self.assertRaisesRegex(RuntimeError, 'filesystem changed'):
+                    backing.verify_backing(leaf, node, RuntimeError, parent_mount=(node.st_dev, 14))
+                verify.assert_not_called()
+                filesystem.return_value = 'btrfs'
+                self.assertEqual(backing.verify_backing(leaf, node, RuntimeError, parent_mount=(node.st_dev, 14)),
+                                 {'inode_generation': 1})
+                verify.assert_called_once()
+
     def test_provisioning_rechecks_once_after_settling_transient_reservations(self):
         pending = backing.ParentSpace('btrfs', 28 * 1024 * backing.MIB, None, 0, 16384)
         settled = backing.ParentSpace('btrfs', 28 * 1024 * backing.MIB, None, 160 * backing.MIB, 16384)

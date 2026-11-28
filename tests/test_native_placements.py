@@ -238,11 +238,61 @@ class TestKernelOwnership(unittest.TestCase):
             stats[host].f_files, stats[host].f_favail = 100000, 4096
             ext4 = observed.side_effect
             observed.side_effect = None
-            observed.return_value = physical.ParentSpace('btrfs', 8 * db.GIB, None, 200 * 1024 ** 2, 16384)
+            mount = (host_dev, 4)
+            observed.return_value = physical.ParentSpace('btrfs', 8 * db.GIB, None, 200 * 1024 ** 2, 16384, mount)
             with patch.object(physical, 'verify_backing'):
                 proof = n.devbox.storage_mount(build, 8 * db.GIB, info)['managed_storage']
                 self.assertIsNone(proof['host_available_inodes'])
                 self.assertEqual(proof['host_available_metadata_bytes'], 200 * 1024 ** 2)
+
+            fresh = physical.ParentSpace('btrfs', 8 * db.GIB, None, 2 * 4096 * 16384, 16384, mount)
+            low = physical.ParentSpace('btrfs', 8 * db.GIB, None, 0, 16384, mount)
+            low_bytes = physical.ParentSpace('btrfs', 8 * db.GIB - 1, None, 0, 16384, mount)
+            replacement = physical.ParentSpace('btrfs', 8 * db.GIB, None, 0, 16384, (host_dev, 90))
+            for samples, actions, for_recovery, refusal, last_stage in (
+                ([low, fresh], ['sample', 'backing', 'sample'], False, None, 'physical-capacity'),
+                ([fresh, low, low], ['sample', 'backing', 'sample', 'sync', 'sample'],
+                 False, 'metadata reserve', 'physical-capacity'),
+                ([low, low, fresh], ['sample', 'backing', 'sample', 'sync', 'sample'], False, None, 'physical-capacity'),
+                ([fresh, low_bytes], ['sample', 'backing', 'sample'], False, 'physical host byte', 'physical-capacity'),
+                ([fresh, replacement], ['sample', 'backing', 'sample'],
+                 False, 'filesystem changed', 'physical-btrfs-resample'),
+                ([fresh, low, replacement], ['sample', 'backing', 'sample', 'sync', 'sample'],
+                 False, 'filesystem changed', 'physical-btrfs-resample'),
+                ([low], ['sample', 'backing'], True, None, 'physical-btrfs-backing'),
+            ):
+                with self.subTest(samples=samples, for_recovery=for_recovery):
+                    seen, stages, pending = [], [], iter(samples)
+
+                    def observe(path, _error):
+                        self.assertEqual(path, host)
+                        seen.append('sample')
+                        return next(pending)
+
+                    def verify(path, node, _error, *, parent_mount):
+                        self.assertEqual(path, parent_backing)
+                        self.assertEqual(node.st_ino, 19)
+                        self.assertEqual(parent_mount, None if for_recovery else mount)
+                        seen.append('backing')
+                        return {'inode_generation': 1}
+
+                    def sync(command, **kwargs):
+                        self.assertEqual(command, ('/usr/bin/sync', '-f', '--', host))
+                        self.assertEqual(kwargs['timeout'], 30)
+                        seen.append('sync')
+
+                    observed.side_effect = observe
+                    with (patch.object(n.os, 'geteuid', return_value=0),
+                          patch.object(physical, 'verify_backing', side_effect=verify),
+                          patch.object(physical.subprocess, 'run', side_effect=sync)):
+                        if refusal:
+                            with self.assertRaisesRegex(db.Blocked, refusal):
+                                n.devbox.managed_storage(info, for_recovery=for_recovery, report_stage=stages.append)
+                        else:
+                            proof = n.devbox.managed_storage(info, for_recovery=for_recovery, report_stage=stages.append)
+                            self.assertEqual(proof['host_available_metadata_bytes'], samples[-1].metadata_bytes)
+                    self.assertEqual(seen, actions)
+                    self.assertEqual(stages[-1], last_stage)
             observed.side_effect = ext4
             framed[parent_backing].st_blocks -= 1
             with self.assertRaisesRegex(db.Blocked, 'sparse'):

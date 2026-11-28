@@ -44,6 +44,9 @@ MAINTENANCE_ADMISSION_STAGES = frozenset(('bootstrap-access', 'provider-ssh', 'e
                                          'context-content', 'protected-source', 'source-verification',
                                          'managed-storage', 'bootstrap-lock'))
 MAINTENANCE_SOURCE_STAGES = frozenset(('context-source', 'executing-source', 'upstream-head-and-bytes'))
+MAINTENANCE_STORAGE_STAGES = frozenset(('mountinfo', 'mount', 'mountpoint', 'loop-backing', 'ext4-capacity',
+                                       'physical-observation', 'physical-btrfs-backing', 'physical-btrfs-resample',
+                                       'physical-capacity'))
 PLATFORM_RELEASES = '/var/lib/dev-pair/platform-releases'
 IMPORTED_KIND = 'maintenance-imported-release-admission'
 ENTER_SHA256 = '75359e1965dcb9897a221db7818be098138154ee11c2eb2de34989a37c4b8bb8'
@@ -1824,6 +1827,7 @@ class Gptbox(Bootstrap):
                 return {**target, 'preview': 'prepare-maintenance-host', 'changes': False, 'job_admission': False,
                         'source_verification': 'complete' if available else 'pending signed Git prerequisite'}
             self.maintenance_admission_stage = 'managed-storage'
+            self.maintenance_storage_stage = None
             self.maintenance_storage()
             self.maintenance_admission_stage = 'bootstrap-lock'
             with self.lock():
@@ -1988,11 +1992,17 @@ class Gptbox(Bootstrap):
     def maintenance_storage(self):
         from devbox import managed_storage
 
+        def observe(stage):
+            self.maintenance_storage_stage = stage
+
+        report_stage = observe if getattr(self, 'maintenance_admission_stage', None) == 'managed-storage' else None
+        if report_stage is not None:
+            report_stage('mountinfo')
         with self.path('/proc/self/mountinfo').open('rb') as stream:
             raw = stream.read(1024 * 1024 + 1)
         if not 0 < len(raw) <= 1024 * 1024:
             raise Blocked('maintenance managed storage mount inventory is unbounded')
-        return managed_storage(raw.decode())['device']
+        return managed_storage(raw.decode(), report_stage=report_stage)['device']
 
     def initialize(self, context, expected, upstream, revision, sources, password_file=None, apply=False, retry=False,
                    console_receipt=None):
@@ -2773,6 +2783,10 @@ def maintenance_install_cli(stage, argv):
             detail = getattr(app, 'source_stage', None)
             if preparing == 'source-verification' and detail in MAINTENANCE_SOURCE_STAGES:
                 preparing += '/' + detail
+            elif preparing == 'managed-storage':
+                detail = getattr(app, 'maintenance_storage_stage', None)
+                if detail in MAINTENANCE_STORAGE_STAGES:
+                    preparing += '/' + detail
             reasons = ((subprocess.TimeoutExpired, 'timed-out'), (TimeoutError, 'timed-out'),
                        (FileNotFoundError, 'input-unavailable'), (PermissionError, 'access-denied'),
                        (subprocess.SubprocessError, 'check-failed'))

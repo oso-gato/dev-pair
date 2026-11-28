@@ -812,6 +812,21 @@ class MaintenanceHostAdmissionTests(unittest.TestCase):
             self.assertEqual(self.trace, [])
             self.assertFalse(self.app.state.exists())
 
+    def test_apply_distinguishes_managed_mount_refusal_before_lock(self):
+        mountinfo = self.app.path('/proc/self/mountinfo')
+        mountinfo.parent.mkdir(parents=True)
+        mountinfo.write_text('4 1 8:1 / /private-operator-path rw - ext4 /dev/sensitive-name rw\n')
+        with ExitStack() as stack:
+            for method in ('preflight', 'context_inputs', 'protect_host_sources', 'protected', 'inputs'):
+                stack.enter_context(patch.object(self.app, method))
+            lock = stack.enter_context(patch.object(self.app, 'lock'))
+            args = ['--bootstrap-source', '192.0.2.33/32', '--apply']
+            self.assertEqual(self.run_cli(args), (
+                2, '', 'Maintenance host preparation blocked at managed-storage/mount (rejected)\n'))
+            self.assertEqual(self.run_cli(args, uid=1000), (
+                2, '', 'Maintenance installation blocked; inspect protected evidence locally\n'))
+            lock.assert_not_called()
+
     def test_final_public_helper_check_is_reported_as_executing_source(self):
         upstream = self.root / 'upstream'
         upstream.mkdir()

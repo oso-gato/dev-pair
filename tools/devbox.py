@@ -25,6 +25,7 @@ import managed_backing
 ROOT = Path('/var/lib/dev-pair/development')
 MANAGED_BACKING = Path('/var/lib/dev-pair-managed.ext4')
 MANAGED_INODE_LIMIT = 1310720
+HOST_BYTE_RESERVE = 8 * db.GIB
 HOST_INODE_RESERVE = 4096
 DP_DEV_SUBORDINATES = [(1065536, 65536)]
 
@@ -54,8 +55,10 @@ def private_dir(path, account):
     return info
 
 
-def managed_storage(mountinfo, *, for_recovery=False):
+def managed_storage(mountinfo, *, for_recovery=False, report_stage=None):
     """Prove the enclosing ext4 and require fresh-write reserves by default."""
+    observe_stage = report_stage or (lambda _stage: None)
+    observe_stage('mount')
     root = ROOT.parent
     entries = [line.split() for line in mountinfo.splitlines()]
     rows = [row for row in entries if row[4] == str(root)]
@@ -68,11 +71,13 @@ def managed_storage(mountinfo, *, for_recovery=False):
                and 'discard' not in options.split(',')
                and sum(entry[2] == row[2] for entry in entries) == 1,
                'managed ext4 mount geometry or safety flags differ')
+    observe_stage('mountpoint')
     node = root.lstat()
     db.require(root.resolve(strict=True) == root and stat.S_ISDIR(node.st_mode)
                and (node.st_uid, node.st_gid, stat.S_IMODE(node.st_mode)) == (0, 0, 0o755)
                and row[2] == f'{os.major(node.st_dev)}:{os.minor(node.st_dev)}',
                'managed ext4 mountpoint ownership or device differs')
+    observe_stage('loop-backing')
     loop = Path('/sys/dev/block') / row[2] / 'loop'
     db.require(Path((loop / 'backing_file').read_text().strip()) == MANAGED_BACKING
                and (loop / 'offset').read_text().strip() == '0'
@@ -86,16 +91,31 @@ def managed_storage(mountinfo, *, for_recovery=False):
                and backing.st_dev == host_node.st_dev != node.st_dev
                and 0 < backing.st_size <= 20 * db.GIB and backing.st_blocks * 512 >= backing.st_size,
                'managed ext4 backing is foreign, sparse or exceeds twenty GiB')
+    observe_stage('ext4-capacity')
     guest = os.statvfs(root)
     db.require(0 < guest.f_blocks * guest.f_frsize <= backing.st_size
                and 0 < guest.f_files <= MANAGED_INODE_LIMIT and 0 <= guest.f_favail <= guest.f_files,
                'managed ext4 byte or inode ceiling is unavailable')
-    host = managed_backing.observe(MANAGED_BACKING.parent, db.Blocked)
-    if host.kind == 'btrfs' and os.geteuid() == 0:
-        managed_backing.verify_backing(MANAGED_BACKING, backing, db.Blocked)
+    observe_stage('physical-observation')
+    parent = MANAGED_BACKING.parent
+    host = managed_backing.observe(parent, db.Blocked)
+    protected_btrfs = host.kind == 'btrfs' and os.geteuid() == 0
+    if protected_btrfs:
+        observe_stage('physical-btrfs-backing')
+        expected = host.mount if not for_recovery else None
+        db.require(for_recovery or expected is not None and expected[0] == backing.st_dev,
+                   'protected Btrfs backing filesystem changed')
+        managed_backing.verify_backing(MANAGED_BACKING, backing, db.Blocked, parent_mount=expected)
     if not for_recovery:
+        observe_stage('ext4-capacity')
         db.require(guest.f_favail > 0, 'managed ext4 byte or inode ceiling is unavailable')
-        host.check(8 * db.GIB, HOST_INODE_RESERVE, db.Blocked, 'physical host byte and finite inode reserve required')
+        if protected_btrfs:
+            # The synchronous backing check can change physical free space.
+            observe_stage('physical-btrfs-resample')
+            host = managed_backing.provisioning_space(parent, db.Blocked, HOST_INODE_RESERVE,
+                                                      minimum_bytes=HOST_BYTE_RESERVE, parent_mount=expected)
+        observe_stage('physical-capacity')
+        host.check(HOST_BYTE_RESERVE, HOST_INODE_RESERVE, db.Blocked, 'physical host byte and finite inode reserve required')
     return {'device': row[2], 'source': source, 'bytes': guest.f_blocks * guest.f_frsize,
             'backing_bytes': backing.st_size, 'backing_inode': backing.st_ino,
             'available_bytes': guest.f_bavail * guest.f_frsize, 'inodes': guest.f_files,
