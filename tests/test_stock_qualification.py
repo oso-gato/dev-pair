@@ -13,9 +13,12 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import gptbox
+import gptbox_runtime as runtime
 import platform_release as release
 import stock_qualification as stock
 from platform_release_protocol import Blocked
+from provider_broker import canonical
+from stock_qualification_runner import settled_rows, startup_bundle
 
 SOURCE = 'a' * 40
 CONTEXT = 'b' * 64
@@ -24,24 +27,35 @@ UUID = '01234567-89ab-4def-8101-23456789abcd'
 
 
 def projected_receipt(image, toolset, manifest, run):
+    role = image['role']
     def ident(label):
         return stock.sha(label.encode())
 
     def turn(action):
+        selection = {'action': action, 'session_uuid': UUID, 'model': toolset['model'], 'effort': toolset['effort']}
+        tools = runtime.codex_tooling_args(selection, {'toolset': toolset})
+        challenge = ident(action+'challenge')
         return {'action': action, 'session_uuid': UUID, 'events_sha256': ident(action+'events'),
-                'argv_sha256': ident(action+'argv'), 'result_sha256': ident(action+'result'),
-                'challenge_sha256': ident(action+'challenge'), 'loaded_companion': True, 'stock_standard': True,
+                'argv_sha256': stock.sha(canonical(runtime.job_codex_argv(selection, 1, tools))),
+                'result_sha256': ident(action+'result'),
+                'challenge_sha256': challenge, 'observed_challenge_sha256': challenge,
+                'loaded_companion': True, 'stock_standard': True,
                 'tools': [['custom', 'exec']], 'nested_tools': ['exec_command'],
                 'requests': [{'bytes': 60000 + i, 'sha256': ident(action+str(i))} for i in (1, 2)]}
 
     bundle = {name: {'bytes': len(name), 'sha256': stock.sha(name.encode())} for name in stock.ARCHIVE_PATH}
     bundle.update(codex=toolset['binary'], companion=toolset['companion'], catalog=toolset['catalog']['derived'])
-    measure = {'fixture': stock.FIXTURE, 'config_sha256': ident('config'), 'requirements_sha256': ident('requirements'),
-               'startup_sha256': ident('startup'), 'rollout_prefix_sha256': ident('old'), 'rollout_sha256': ident('new'),
+    runtime_bytes = Path(runtime.__file__).read_bytes()
+    bundle['runtime'] = {'bytes': len(runtime_bytes), 'sha256': stock.sha(runtime_bytes)}
+    requirements, config = stock.capability_config(role)
+    turns = [turn('start'), turn('resume')]
+    measure = {'fixture': stock.FIXTURE, 'config_sha256': stock.sha(config), 'requirements_sha256': stock.sha(requirements),
+               'startup_sha256': ident(startup_bundle(role)), 'rollout_prefix_sha256': ident('old'), 'rollout_sha256': ident('new'),
                'rollout_before': 4096, 'rollout_after': 8192, 'standard_responses': True, 'settled_requests': 4,
-               'turns': [turn('start'), turn('resume')]}
+               'settled_sha256': stock.sha(canonical(settled_rows(role, turns))), 'turns': turns}
     return {'schema': 1, 'kind': stock.FIXTURE, 'publisher_run': run, 'image': image, 'oci_manifest_sha256': manifest,
-            'toolset': toolset, 'member_digests': bundle, 'broker_sha256': ident('broker'), 'measure': measure}
+            'toolset': toolset, 'member_digests': bundle, 'measure': measure,
+            'broker_sha256': stock.sha(Path(stock.__file__).with_name('provider_broker.py').read_bytes())}
 
 
 class StockQualificationTests(unittest.TestCase):
@@ -58,7 +72,7 @@ class StockQualificationTests(unittest.TestCase):
     def blob(raw):
         return {'bytes': len(raw), 'sha256': stock.sha(raw)}
 
-    def layer(self, inspector, members, *, root_entries=False):
+    def layer(self, inspector, members, *, root_entries=False, entries=()):
         raw = io.BytesIO()
         with tarfile.open(fileobj=raw, mode='w') as stream:
             if root_entries:
@@ -66,6 +80,8 @@ class StockQualificationTests(unittest.TestCase):
                     member = tarfile.TarInfo(folder)
                     member.type, member.mode = tarfile.DIRTYPE, 0o755
                     stream.addfile(member)
+            for entry in entries:
+                stream.addfile(entry)
             for path, mode, body in members:
                 member = tarfile.TarInfo(path)
                 member.mode, member.size = mode, len(body)
@@ -116,6 +132,48 @@ class StockQualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, 'duplicate protected OCI layer member'):
             self.layer(collector, [member, member])
 
+    def test_effective_role_keeps_children_through_directory_mode_changes(self):
+        collector, payload = self.prepared_layer()
+        entry = tarfile.TarInfo('opt/dev-pair/bin')
+        entry.type, entry.mode = tarfile.DIRTYPE, 0o775
+        self.layer(collector, [], entries=[entry])
+        self.assertEqual((self.root / 'codex').read_bytes(), payload['codex'])
+        with self.assertRaisesRegex(Blocked, 'protected ancestors are missing'):
+            collector.verified_members(self.image, {})
+        entry.mode = 0o755
+        self.layer(collector, [], entries=[entry])
+        collector.verified_members(self.image, {})
+
+    def test_effective_role_rejects_untracked_hardlink_and_inherited_foreign_ancestor(self):
+        collector, payload = self.prepared_layer()
+        alias = tarfile.TarInfo('var/lib/alias')
+        alias.type, alias.linkname = tarfile.LNKTYPE, './opt/dev-pair/bin/codex'
+        with self.assertRaisesRegex(Blocked, 'hardlink aliases a protected'):
+            self.layer(collector, [], entries=[alias])
+        parent = tarfile.TarInfo('opt/dev-pair/bin')
+        parent.type, parent.linkname = tarfile.SYMTYPE, '/tmp'
+        self.layer(collector, [], entries=[parent])
+        with self.assertRaisesRegex(Blocked, 'through a foreign ancestor'):
+            self.layer(collector, [(stock.ARCHIVE_PATH['codex'], 0o555, payload['codex'])])
+
+    def test_effective_role_replaces_descendants_on_opaque_whiteouts_and_reintroductions(self):
+        collector, payload = self.prepared_layer()
+        codex = (stock.ARCHIVE_PATH['codex'], 0o555, payload['codex'])
+        companion = (stock.ARCHIVE_PATH['companion'], 0o555, payload['companion'])
+        self.layer(collector, [codex, ('opt/dev-pair/bin/.wh..wh..opq', 0o644, b'')])
+        self.assertTrue((self.root / 'codex').exists())
+        self.assertFalse((self.root / 'companion').exists())
+        self.layer(collector, [companion])
+        collector.verified_members(self.image, {})
+        self.layer(collector, [('opt/dev-pair/bin', 0o644, b'foreign')])
+        parent = tarfile.TarInfo('opt/dev-pair/bin')
+        parent.type, parent.mode = tarfile.DIRTYPE, 0o755
+        self.layer(collector, [], entries=[parent])
+        with self.assertRaisesRegex(Blocked, 'are missing'):
+            collector.verified_members(self.image, {})
+        self.layer(collector, [codex, companion])
+        collector.verified_members(self.image, {})
+
     def test_paired_writer_and_reader_bind_receipt_to_run_image_and_complete_local_tool(self):
         tooling = release.tooling_row({'schema': 2, 'toolset': self.toolset})
         receipt = projected_receipt(self.image, self.toolset, MANIFEST, 77)
@@ -129,8 +187,32 @@ class StockQualificationTests(unittest.TestCase):
             with self.assertRaisesRegex(Blocked, 'publisher and image'):
                 release.validate_image_part(self.root, 'maintenance', SOURCE, self.end, tooling, run=78)
             for field, value in (('loaded_companion', False), ('nested_tools', ['collaboration_spawn_agent']),
-                                 ('session_uuid', '01234567-89ab-4def-8101-23456789abce')):
+                                 ('session_uuid', '01234567-89ab-4def-8101-23456789abce'),
+                                 ('observed_challenge_sha256', '0'*64), ('argv_sha256', '0'*64)):
                 changed = copy.deepcopy(part)
                 changed['qualification']['measure']['turns'][1][field] = value
                 with self.assertRaises(Blocked):
                     release.part_record(changed, tooling, 77)
+            changed = copy.deepcopy(part)
+            changed['qualification']['measure']['settled_sha256'] = '0'*64
+            with self.assertRaisesRegex(Blocked, 'settled effects differ'):
+                release.part_record(changed, tooling, 77)
+            development = projected_receipt({**self.image, 'role': 'development'}, self.toolset, MANIFEST, 77)
+            stock.validate_receipt(development, development['image'], MANIFEST, tooling, 77)
+            changed['qualification']['measure'] = development['measure']
+            with self.assertRaisesRegex(Blocked, 'exact qualified role'):
+                release.part_record(changed, tooling, 77)
+
+    def test_publisher_checks_source_local_broker_and_runtime(self):
+        tooling = release.tooling_row({'schema': 2, 'toolset': self.toolset})
+        receipt = projected_receipt(self.image, self.toolset, MANIFEST, 77)
+        for field in ('broker_sha256', 'runtime'):
+            changed = copy.deepcopy(receipt)
+            if field == 'runtime':
+                changed['member_digests'][field]['sha256'] = '0'*64
+            else:
+                changed[field] = '0'*64
+            stock.validate_receipt(changed, self.image, MANIFEST, tooling, 77)
+            with self.assertRaisesRegex(Blocked, 'protected publishing source'):
+                stock.validate_publisher_sources(changed)
+        stock.validate_publisher_sources(receipt)

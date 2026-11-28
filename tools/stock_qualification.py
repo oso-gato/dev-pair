@@ -157,7 +157,7 @@ class SealedRole:
                 self.expansion -= previous['bytes']
                 (self.work / self.files[name]).unlink()
 
-        def inspect(raw_name, member, _link, size, body):
+        def inspect(raw_name, member, link, size, body):
             name = raw_name.removeprefix('./').rstrip('/')
             if name in ('', '.'):
                 require(member.isdir() and member.uid == member.gid == 0 and not member.mode & 0o022,
@@ -166,6 +166,11 @@ class SealedRole:
             path = PurePosixPath(name)
             require(not path.is_absolute() and str(path) == name and '..' not in path.parts, 'noncanonical sealed layer path')
             require(not any(under(name, shadow) for shadow in SHADOWS), 'unexpected stock Codex loader resource')
+            if member.islnk():
+                target = PurePosixPath(link.removeprefix('./'))
+                require(link and not target.is_absolute() and '..' not in target.parts, 'unsafe sealed layer hardlink')
+                require(str(target) not in self.files and str(target) not in self.ancestors,
+                        'sealed layer hardlink aliases a protected role member')
             if path.name.startswith('.wh.'):
                 parent = '' if str(path.parent) == '.' else str(path.parent)
                 opaque = path.name == '.wh..wh..opq'
@@ -178,7 +183,8 @@ class SealedRole:
                 return
             require(name not in changes, 'duplicate protected OCI layer member')
             if name in self.ancestors:
-                changes[name] = member.isdir() and member.uid == member.gid == 0 and not member.mode & 0o7022
+                # A directory metadata change leaves its lower children intact.
+                changes[name] = ('directory', member.uid == member.gid == 0 and not member.mode & 0o7022) if member.isdir() else None
                 return
             key = self.files[name]
             discard(name)
@@ -199,17 +205,22 @@ class SealedRole:
             changes[name] = {'sha256': checksum.hexdigest(), 'bytes': size, 'mode': member.mode}
 
         digest, size = inspect_layer(stream, maximum, end, inspect, ownership=True)
-        require(not any(value is False and any(name != parent and under(name, parent) for name in changes)
-                        for parent, value in changes.items()), 'protected layer changes a file through a foreign ancestor')
+        def hidden(name):
+            return any(under(name, hide) and (not opaque or name != hide) for hide, opaque in removed)
+
+        for name in changes:
+            for parent in PurePosixPath(name).parents:
+                path = str(parent)
+                inherited = self.resolved.get(path, ()) if not hidden(path) else ()
+                require(changes.get(path, inherited) is not None, 'protected layer changes a file through a foreign ancestor')
         for name in tuple(self.resolved):
-            if any(under(name, hide) and (not opaque or name != hide) for hide, opaque in removed) or any(
-                    value is False and name != parent and under(name, parent) for parent, value in changes.items()):
+            if hidden(name) or any(value is None and name != parent and under(name, parent) for parent, value in changes.items()):
                 discard(name)
         self.resolved.update(changes)
         return digest, size
 
     def verified_members(self, image, proof):
-        require(all(self.resolved.get(name) is True for name in self.ancestors)
+        require(all(self.resolved.get(name) == ('directory', True) for name in self.ancestors)
                 and all(type(self.resolved.get(path)) is dict for path in self.files),
                 'effective stock role files or protected ancestors are missing')
         data = {}
@@ -248,7 +259,9 @@ class SealedRole:
 
 
 def validate_receipt(value, image, manifest, tooling, run=None):
-    from stock_qualification_runner import CODE_FUNCTIONS, ROOT_FUNCTIONS
+    import gptbox_runtime as runtime
+    from provider_broker import canonical as request_bytes
+    from stock_qualification_runner import CODE_FUNCTIONS, ROOT_FUNCTIONS, settled_rows, startup_bundle
     import uuid
 
     fields(value, 'schema kind publisher_run image oci_manifest_sha256 toolset member_digests broker_sha256 measure')
@@ -269,24 +282,34 @@ def validate_receipt(value, image, manifest, tooling, run=None):
             and members['catalog'] == spec['catalog']['derived'], 'qualified member digest differs from authenticated tooling')
     hex_id(value['broker_sha256'])
     measure = fields(value['measure'], 'fixture config_sha256 requirements_sha256 startup_sha256 turns rollout_before rollout_after '
-                     'rollout_prefix_sha256 rollout_sha256 settled_requests standard_responses')
+                     'rollout_prefix_sha256 rollout_sha256 settled_requests settled_sha256 standard_responses')
     require(measure['fixture'] == FIXTURE and type(measure['settled_requests']) is int and measure['settled_requests'] == 4
             and measure['standard_responses'] is True and type(measure['rollout_before']) is type(measure['rollout_after']) is int
             and 0 < measure['rollout_before'] < measure['rollout_after'] <= 4*MIB,
             'same-session offline role continuity was not measured')
-    for name in ('config_sha256', 'requirements_sha256', 'startup_sha256', 'rollout_prefix_sha256', 'rollout_sha256'):
+    for name in ('config_sha256', 'requirements_sha256', 'startup_sha256', 'rollout_prefix_sha256', 'rollout_sha256', 'settled_sha256'):
         hex_id(measure[name])
+    role = image['role']
+    requirements, config = capability_config(role)
+    require((measure['requirements_sha256'], measure['config_sha256'], measure['startup_sha256']) ==
+            (sha(requirements), sha(config), sha(startup_bundle(role).encode())),
+            'measured stock startup and settings differ from the exact qualified role')
     require(measure['rollout_prefix_sha256'] != measure['rollout_sha256'], 'same-session rollout did not advance')
     turns = measure['turns']
     require(type(turns) is list and len(turns) == 2, 'missing start and resume qualification turns')
     for action, turn in zip(('start', 'resume'), turns):
-        fields(turn, 'action session_uuid events_sha256 argv_sha256 result_sha256 challenge_sha256 requests tools '
+        fields(turn, 'action session_uuid events_sha256 argv_sha256 result_sha256 challenge_sha256 observed_challenge_sha256 requests tools '
                      'nested_tools loaded_companion stock_standard')
         require(turn['action'] == action and turn['loaded_companion'] is True and turn['stock_standard'] is True
                 and type(turn['session_uuid']) is str and str(uuid.UUID(turn['session_uuid'])) == turn['session_uuid'],
                 'qualified turn lacks the expected stock execution and identity')
         for name in ('events_sha256', 'argv_sha256', 'result_sha256', 'challenge_sha256'):
             hex_id(turn[name])
+        require(turn['observed_challenge_sha256'] == turn['challenge_sha256'], 'actual Code Mode challenge differs from its fixed input')
+        selection = {'action': action, 'model': spec['model'], 'effort': spec['effort'], 'session_uuid': turn['session_uuid']}
+        fixed = runtime.codex_tooling_args(selection, {'toolset': spec})
+        require(turn['argv_sha256'] == sha(request_bytes(runtime.job_codex_argv(selection, 1, fixed))),
+                'measured stock startup arguments differ from the qualified role')
         requests = turn['requests']
         require(type(requests) is list and len(requests) == 2, 'qualified processed-request count differs')
         for request in requests:
@@ -309,16 +332,25 @@ def validate_receipt(value, image, manifest, tooling, run=None):
             and all(turns[0][key] != turns[1][key] for key in ('argv_sha256', 'events_sha256', 'result_sha256', 'challenge_sha256'))
             and len({part['sha256'] for turn in turns for part in turn['requests']}) == 4,
             'stock tool effects, normalized requests or resumed session do not correlate')
+    require(turns[0]['tools'] == turns[1]['tools'] and turns[0]['nested_tools'] == turns[1]['nested_tools']
+            and measure['settled_sha256'] == sha(request_bytes(settled_rows(role, turns))),
+            'measured stock tool declarations or settled effects differ')
     return value
 
 
 def certify(collector, image, manifest, proof, tooling, run, end):
     assets, data = collector.verified_members(image, proof)
     measurement = run_sandbox(assets, image['role'], collector.tooling, collector.work, end)
-    requirements, config = capability_config(image['role'])
-    require((measurement['requirements_sha256'], measurement['config_sha256']) == (sha(requirements), sha(config)),
-            'observed stock role did not load the reviewed configuration')
     broker = Path(__file__).with_name('provider_broker.py').read_bytes()
     receipt = {'schema': 1, 'kind': FIXTURE, 'publisher_run': run, 'image': image, 'oci_manifest_sha256': manifest,
                'toolset': collector.tooling, 'member_digests': data, 'broker_sha256': sha(broker), 'measure': measurement}
     return validate_receipt(receipt, image, manifest, tooling, run)
+
+
+def validate_publisher_sources(receipt):
+    """Validate source-specific digests in the originating protected checkout."""
+    source = Path(__file__).resolve().parent
+    runtime = (source / 'gptbox_runtime.py').read_bytes()
+    require(receipt['broker_sha256'] == sha((source / 'provider_broker.py').read_bytes()) and
+            receipt['member_digests']['runtime'] == {'bytes': len(runtime), 'sha256': sha(runtime)},
+            'qualified broker or runtime differs from the protected publishing source')

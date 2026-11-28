@@ -35,6 +35,15 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def startup_bundle(role):
+    return '\n\n'.join(name + '\nBound synthetic startup document for the ' + role + ' role.' for name in runtime.STARTUP_IDS)
+
+
+def settled_rows(role, turns):
+    return sorted((role, 'qualification-' + turn['action'], index, request['sha256'], 'completed')
+                  for turn in turns for index, request in enumerate(turn['requests'], 1))
+
+
 def tool_catalog(rows):
     runtime.require(type(rows) is list and 0 < len(rows) <= 32, 'standard tool catalog missing')
     observed = []
@@ -71,6 +80,7 @@ class OfflineResponses:
         self.failure = None
         self.startup = startup
         self.children = None
+        self.observed_challenge = None
 
     def tool_result(self, inputs):
         matches = [row['output'] for row in inputs
@@ -80,12 +90,15 @@ class OfflineResponses:
         results = [json.loads(text) for text in texts if text.startswith('{')]
         runtime.require(len(results) == 1, 'Code Mode did not return its fixed command result')
         observation = results[0]
+        lines = observation['result']['output'].splitlines()
+        challenges = [line for line in lines if line == self.challenge]
         runtime.require(type(observation['result']['exit_code']) is int and observation['result']['exit_code'] == 0
-                        and self.challenge in observation['result']['output']
+                        and len(challenges) == 1
                         and type(observation['tools']) is list and len(set(observation['tools'])) == len(observation['tools'])
                         and 'exec_command' in observation['tools'] and set(observation['tools']) <= CODE_FUNCTIONS,
                         'Code Mode command or local tool scope differs')
         self.children = sorted(observation['tools'])
+        self.observed_challenge = digest(challenges[0].encode())
         return digest(broker.canonical(matches[0]))
 
     def responses(self, raw, _deadline):
@@ -258,6 +271,7 @@ def measure_turn(role, action, tools, allowance, session, prior_prompt, startup)
               'argv_sha256': digest(broker.canonical(runtime.job_codex_argv(selection, 1, tools))),
               'result_sha256': provider.result, 'requests': provider.requests, 'tools': provider.tools,
               'nested_tools': provider.children, 'challenge_sha256': digest(challenge.encode()),
+              'observed_challenge_sha256': provider.observed_challenge,
               'loaded_companion': True, 'stock_standard': True}
     return fields, provider.prompt
 
@@ -284,7 +298,7 @@ def measure(encoded):
     selection = {'model': toolset['model'], 'effort': toolset['effort']}
     arguments = runtime.codex_tooling_args(selection, {'toolset': toolset})
     allowance = allowance_scope(int(time.time()))
-    startup = '\n\n'.join(name + '\nBound synthetic startup document for the ' + role + ' role.' for name in runtime.STARTUP_IDS)
+    startup = startup_bundle(role)
     first, prompt = measure_turn(role, 'start', arguments, allowance, None, None, startup)
     prefix = rollout(first['session_uuid'])
     second, _ = measure_turn(role, 'resume', arguments, allowance, first['session_uuid'], prompt, startup)
@@ -292,11 +306,15 @@ def measure(encoded):
     remaining = allowance.remaining()
     runtime.require(len(final) > len(prefix) and final.startswith(prefix) and remaining['status'] == 'available'
                     and remaining['reserved_microusd'] > 0, 'saved session or scoped allowance did not continue')
+    with allowance.connection() as connection:
+        effects = connection.execute('SELECT role, operation, attempt, body_sha256, state FROM request_effect '
+                                     'ORDER BY role, operation, attempt').fetchall()
+    runtime.require(effects == settled_rows(role, (first, second)), 'normalized requests do not match actual allowance settlements')
     return {'fixture': FIXTURE, 'config_sha256': digest(user), 'requirements_sha256': digest(req),
             'startup_sha256': digest(startup.encode()),
             'turns': [first, second], 'rollout_before': len(prefix), 'rollout_after': len(final),
             'rollout_prefix_sha256': digest(prefix), 'rollout_sha256': digest(final),
-            'settled_requests': 4, 'standard_responses': True}
+            'settled_requests': len(effects), 'settled_sha256': digest(broker.canonical(effects)), 'standard_responses': True}
 
 
 if __name__ == '__main__':

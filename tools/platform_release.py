@@ -420,6 +420,10 @@ def assemble(inputs, output, source, run_id, previous, quota, *, agent=False, ba
         directory = inputs / name
         selection = tooling if role != 'devbox' else None
         part, _ = validate_image_part(directory, role, source, end, selection, run=run_id)
+        if 'qualification' in part:
+            from stock_qualification import validate_publisher_sources
+
+            validate_publisher_sources(part['qualification'])
         components[COMPONENT[role]] = portable_image(part, selection)
         transports[role] = {'name': name, 'files': transport_record(directory, (archive_name(role), PART_FILE), ARCHIVE_LIMIT, end)}
     if not agent:
